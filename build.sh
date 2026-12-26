@@ -12,6 +12,7 @@ export CINCH_ROOT="${sources%/}"
 export CINCH_BASE="${sources}packages/stdlib"
 export CINCH_SHARED_CACHE="$cinch_src/build/shared-cache"
 seed="${provider}cinch"
+mkdir -p "$here/bin"
 cd "$here/src"
 case "${1:-build}" in
   check) "$seed" check ./main.cinch ;;
