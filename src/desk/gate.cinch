@@ -1,0 +1,74 @@
+-- | desk/gate: the effect gate.
+--
+-- Every effect the core requests passes through `judge` before the shell
+-- performs it, and every action an outside caller asks for passes through
+-- `permits`. The policy is short: anyone may read; only the person at the
+-- keyboard may change a file or the repository, or quit.
+
+import data/bool
+import data/string as string
+import relation/eq
+import data/result hiding (from, map)
+import desk/core (
+  Action, AppQuit, CommitChanges, EditCopy, EditCut, EditDiscard, EditPaste, EditRedo, EditSave,
+  EditUndo, Effect, SetClipboard, GitCommit, WriteFile, GitDiff, GitStage, GitStatus, GitUnstage,
+  ReadDir, ReadFile, StageChange, UnstageChange
+)
+
+-- | Who asked for the action that led to an effect.
+data Principal
+  | Keyboard: Principal
+  | Outside: Principal
+
+data Verdict
+  | Allow: Verdict
+  | Deny: String -> Verdict
+
+no-outside-writes: String
+no-outside-writes = "an outside caller may not change the repository"
+
+no-outside-saves: String
+no-outside-saves = "an outside caller may not change files"
+
+no-outside-edits: String
+no-outside-edits = "an outside caller may not edit text or use the clipboard"
+
+writes: Principal -> Verdict
+writes who = case who of
+  Keyboard -> Allow
+  Outside -> Deny no-outside-writes
+
+judge: Principal -> Effect -> Verdict
+judge who e = case e of
+  ReadDir _ -> Allow
+  ReadFile _ -> Allow
+  GitStatus _ -> Allow
+  GitDiff _ _ _ -> Allow
+  StageChange _ _ -> writes who
+  UnstageChange _ _ -> writes who
+  CommitChanges _ _ -> writes who
+  SetClipboard _ -> (case who of
+    Keyboard -> Allow
+    Outside -> Deny no-outside-edits)
+  WriteFile _ _ _ -> (case who of
+    Keyboard -> Allow
+    Outside -> Deny no-outside-saves)
+
+-- | Whether a caller may perform an action. The person at the keyboard
+-- may do anything.
+permits: Principal -> Action -> Result String Unit
+permits who a = case who of
+  Keyboard -> Ok ()
+  Outside -> case a of
+    AppQuit -> Err "an outside caller may not quit desk"
+    GitStage -> Err no-outside-writes
+    GitUnstage -> Err no-outside-writes
+    GitCommit -> Err no-outside-writes
+    EditSave -> Err no-outside-saves
+    EditDiscard -> Err no-outside-edits
+    EditUndo -> Err no-outside-edits
+    EditRedo -> Err no-outside-edits
+    EditCut -> Err no-outside-edits
+    EditPaste -> Err no-outside-edits
+    EditCopy -> Err no-outside-edits
+    _ -> Ok ()

@@ -1,0 +1,1714 @@
+-- | desk/core: the pure core of desk.
+--
+-- The state holds base facts only. Everything shown is derived from them
+-- by the functions in this module, and so are the reads: the reads to
+-- perform are the things the screen needs that have not been requested.
+--
+-- `step` takes a message and a state and returns the new state and the
+-- effects it requests. Nothing in this module performs I/O. The shell
+-- (`main`) performs the effects and sends the results back as messages.
+--
+-- Keys follow one rule in every view: where there is a text cursor (a
+-- field or an open menu), characters type; everywhere else they act.
+
+import algebra/arithmetic
+import data/bool
+import data/char as char
+import data/list
+import data/nat
+import data/option hiding (map)
+import data/ordering (EQ, GT, LT, Ordering)
+import data/path (basename, dirname, from-string)
+import data/result hiding (from, map)
+import data/string as string
+import relation/eq
+import relation/ord
+import text/scan (string-lines, string-words)
+
+-- ------------------------------------------------------------------
+-- Base facts
+-- ------------------------------------------------------------------
+
+data Entry = {
+  name: String,
+  is-dir: Bool,
+  size: Nat,
+}
+
+-- | What is known about a directory's contents. `Loading` means no fact
+-- has arrived for it yet.
+data Listing
+  | Loading: Listing
+  | Loaded: List Entry -> Listing
+  | Unreadable: String -> Listing
+
+-- | One row of the git view: a path that differs, in the index (staged)
+-- or in the working tree. `code` is git's one-letter status.
+data Change = {
+  path: String,
+  staged: Bool,
+  code: String,
+}
+
+data View
+  | FilesView: View
+  | GitView: View
+  | EditView: View
+
+data MenuKind
+  | ContextMenu: MenuKind
+  | AllMenu: MenuKind
+
+-- | Where characters are being typed: the filter of the focused list,
+-- the message of a commit, the text of the open file, or the text to
+-- find in it. In the editor one of the last two is always focused.
+data Field
+  | FilterField: Field
+  | CommitField: Field
+  | TextField: Field
+  | FindField: Field
+
+-- | The contents of a file as read: the text itself, its lines without
+-- their endings, whether any line ended with a carriage return, and
+-- whether the last line ended with a newline.
+data Doc = {
+  text: String,
+  lines: List String,
+  crlf: Bool,
+  final-newline: Bool,
+}
+
+-- | The text and cursor of a buffer at one moment, kept for undo.
+data Snap = {
+  lines: List String,
+  row: Nat,
+  col: Nat,
+  dirty: Bool,
+}
+
+-- | What the last change to a buffer was. A run of the same kind of
+-- edit is undone as one step; moving the cursor ends the run.
+data EditKind
+  | Moved: EditKind
+  | Inserted: EditKind
+  | Erased: EditKind
+
+-- | A file being edited. `lines` is never empty. `col` is the column the
+-- cursor wants; on a shorter line it sits at the end. `top` is the first
+-- line shown. `anchor` is the other end of the selection, if there is
+-- one; the cursor is the end that moves. `base` is the file's text when it was last read or
+-- written; `conflict` records that the file on disk no longer matches it.
+data Buffer = {
+  lines: List String,
+  row: Nat,
+  col: Nat,
+  top: Nat,
+  anchor: Option (Nat, Nat),
+  dirty: Bool,
+  crlf: Bool,
+  final-newline: Bool,
+  base: String,
+  conflict: Bool,
+  undo: List Snap,
+  redo: List Snap,
+  last: EditKind,
+}
+
+data Menu = {
+  kind: MenuKind,
+  filter: String,
+  cursor: Nat,
+}
+
+-- | What the core asks the shell to do. The first four read; the next
+-- four change the repository or a file. `WriteFile` carries the path,
+-- the new text, and the text the file is expected to hold now; the write
+-- happens only if it does. `None` writes whatever the file holds. The first argument of a git effect is the
+-- directory to run git in.
+data Effect
+  | ReadDir: String -> Effect
+  | ReadFile: String -> Effect
+  | GitStatus: String -> Effect
+  | GitDiff: String -> String -> Bool -> Effect
+  | StageChange: String -> String -> Effect
+  | UnstageChange: String -> String -> Effect
+  | CommitChanges: String -> String -> Effect
+  | WriteFile: String -> String -> Option String -> Effect
+  | SetClipboard: String -> Effect
+
+-- | The base facts.
+--
+-- `listings`, `files`, `git-diffs` and `buffers` are tables keyed by path
+-- or change. `editing` names the buffer the editor shows.
+-- `message` says why something was refused or failed; `notice` says that
+-- something asked for has happened. Both are cleared by the next action.
+-- `requested` holds the keys of the reads already asked for. `commands`
+-- holds writes that an action has asked for and the shell has not yet
+-- been given. `focus` names the selected row of a view; `row` is where
+-- the cursor falls back to when no row has that name.
+data State = {
+  view: View,
+  cwd: String,
+  focus: Option String,
+  row: Nat,
+  listings: List (String, Listing),
+  files: List (String, Result String Doc),
+  buffers: List (String, Buffer),
+  editing: Option String,
+  show-hidden: Bool,
+  git-status: Option (Result String (List Change)),
+  git-diffs: List (String, Result String (List String)),
+  git-focus: Option String,
+  git-row: Nat,
+  requested: List String,
+  commands: List Effect,
+  filter: String,
+  draft: String,
+  find: String,
+  clip: String,
+  field: Option Field,
+  menu: Option Menu,
+  width: Nat,
+  height: Nat,
+  quit: Bool,
+  message: String,
+  notice: String,
+}
+
+initial: String -> State
+initial dir = State
+  { view = FilesView
+  , cwd = dir
+  , focus = None
+  , row = 0
+  , listings = []
+  , files = []
+  , buffers = []
+  , editing = None
+  , show-hidden = False
+  , git-status = None
+  , git-diffs = []
+  , git-focus = None
+  , git-row = 0
+  , requested = []
+  , commands = []
+  , filter = ""
+  , draft = ""
+  , find = ""
+  , clip = ""
+  , field = None
+  , menu = None
+  , width = 80
+  , height = 24
+  , quit = False
+  , message = ""
+  , notice = ""
+  }
+
+-- ------------------------------------------------------------------
+-- Actions and messages
+-- ------------------------------------------------------------------
+
+-- | A movement of the text cursor.
+data Motion
+  | ToLeft: Motion
+  | ToRight: Motion
+  | ToUp: Motion
+  | ToDown: Motion
+  | ToLineStart: Motion
+  | ToLineEnd: Motion
+  | ToTop: Motion
+  | ToBottom: Motion
+  | ToPageUp: Motion
+  | ToPageDown: Motion
+
+-- | Everything a caller can ask desk to do. Keys, menus and outside
+-- callers all produce values of this type.
+data Action
+  | NavDown: Nat -> Action
+  | NavUp: Nat -> Action
+  | NavTop: Action
+  | NavBottom: Action
+  | NavIn: Action
+  | NavOut: Action
+  | FilesToggleHidden: Action
+  | GitStage: Action
+  | GitUnstage: Action
+  | GitCommit: Action
+  | FilterStart: Action
+  | EditSave: Action
+  | EditDiscard: Action
+  | EditUndo: Action
+  | EditRedo: Action
+  | EditClose: Action
+  | SelectAll: Action
+  | EditCopy: Action
+  | EditCut: Action
+  | EditPaste: Action
+  | EditFind: Action
+  | FindNext: Action
+  | Reload: Action
+  | ViewFiles: Action
+  | ViewGit: Action
+  | ViewEdit: Action
+  | MenuContext: Action
+  | MenuAll: Action
+  | Cancel: Action
+  | TypeText: String -> Action
+  | EraseText: Action
+  | TextMove: Motion -> Bool -> Action
+  | TextDelete: Action
+  | AppQuit: Action
+
+-- | What the shell tells the core.
+data Msg
+  | Act: Action -> Msg
+  | Pressed: String -> Msg
+  | Pasted: String -> Msg
+  | Resized: Nat -> Nat -> Msg
+  | DirRead: String -> Result String (List Entry) -> Msg
+  | FileRead: String -> Result String String -> Msg
+  | GitStatusRead: Result String String -> Msg
+  | GitDiffRead: String -> Result String String -> Msg
+  | GitDone: Result String String -> Msg
+  | FileWritten: String -> Result String Unit -> Msg
+  | FileConflict: String -> Msg
+  | Settled: Msg
+
+-- ------------------------------------------------------------------
+-- Paths and tables
+-- ------------------------------------------------------------------
+
+join-path: String -> String -> String
+join-path dir name =
+  if dir == "/" then string/concat "/" name
+  else string/concat-all [dir, "/", name]
+
+parent-path: String -> String
+parent-path dir =
+  if dir == "/" then "/"
+  else
+    let d = dirname (from-string dir) in
+    if d == "" || d == "." then "/" else d
+
+-- | Insert a row, replacing any row with the same key.
+put: forall a. String -> a -> List (String, a) -> List (String, a)
+put key value table =
+  Cons (key, value) (filter (\r -> case r of (k, _) -> not (k == key)) table)
+
+find-row: forall a. String -> List (String, a) -> Option a
+find-row key table = case table of
+  Nil -> None
+  Cons (k, v) rest -> if k == key then Some v else find-row key rest
+
+index-of: String -> List String -> Option Nat
+index-of key ks = find-index (\k -> k == key) ks
+
+clamp-cursor: Nat -> Nat -> Nat
+clamp-cursor n c =
+  if n == 0 then 0
+  else if c >= n then saturating-sub n 1
+  else c
+
+is-blank: String -> Bool
+is-blank t = case string-words t of
+  Nil -> True
+  _ -> False
+
+drop-last: String -> String
+drop-last t =
+  let n = string/length t in
+  if n == 0 then t else string/slice t 0 (saturating-sub n 1)
+
+-- ------------------------------------------------------------------
+-- Editing text
+-- ------------------------------------------------------------------
+
+smaller: Nat -> Nat -> Nat
+smaller a b = if a < b then a else b
+
+line-at: Nat -> List String -> String
+line-at i ls = case nth i ls of
+  Some l -> l
+  None -> ""
+
+-- | Replace line `i` with the lines given.
+splice: Nat -> List String -> List String -> List String
+splice i new ls = append (take i ls) (append new (drop (i + 1) ls))
+
+-- | The column the cursor is at: the wanted column, or the line's end.
+at-col: Buffer -> Nat
+at-col b = smaller b.col (string/length (line-at b.row b.lines))
+
+snap: Buffer -> Snap
+snap b = Snap { lines = b.lines, row = b.row, col = b.col, dirty = b.dirty }
+
+undo-limit: Nat
+undo-limit = 500
+
+-- | Keep the buffer as it is now as an undo step.
+remember: EditKind -> Buffer -> Buffer
+remember kind b = Buffer { ..b, undo = take undo-limit (Cons (snap b) b.undo), redo = [], last = kind }
+
+same-kind: EditKind -> EditKind -> Bool
+same-kind a b = case (a, b) of
+  (Inserted, Inserted) -> True
+  (Erased, Erased) -> True
+  _ -> False
+
+-- | Before an edit: start a new undo step unless this edit continues a
+-- run of the same kind.
+before: EditKind -> Buffer -> Buffer
+before kind b = if same-kind kind b.last then b else remember kind b
+
+moved: Buffer -> Buffer
+moved b = Buffer { ..b, last = Moved }
+
+-- | Go back one undo step.
+undo-step: Buffer -> Buffer
+undo-step b = case b.undo of
+  Nil -> b
+  Cons sn rest -> Buffer
+    { ..b, lines = sn.lines, row = sn.row, col = sn.col, dirty = sn.dirty, anchor = None
+    , undo = rest, redo = Cons (snap b) b.redo, last = Moved
+    }
+
+-- | Go forward one undo step.
+redo-step: Buffer -> Buffer
+redo-step b = case b.redo of
+  Nil -> b
+  Cons sn rest -> Buffer
+    { ..b, lines = sn.lines, row = sn.row, col = sn.col, dirty = sn.dirty, anchor = None
+    , redo = rest, undo = Cons (snap b) b.undo, last = Moved
+    }
+
+-- | Insert one character at the cursor. A newline splits the line.
+insert-char: Char -> Buffer -> Buffer
+insert-char ch b =
+  let line = line-at b.row b.lines
+      c = at-col b
+      left = string/slice line 0 c
+      right = string/slice line c (string/length line)
+  in if char/code ch == 10 then
+       Buffer { ..b, lines = splice b.row [left, right] b.lines, row = b.row + 1, col = 0, dirty = True }
+     else if char/code ch == 13 then b
+     else
+       Buffer { ..b, lines = splice b.row [string/concat-all [left, string/pack [ch], right]] b.lines, col = c + 1, dirty = True }
+
+insert-chars: List Char -> Buffer -> Buffer
+insert-chars cs b = case cs of
+  Nil -> b
+  Cons ch rest -> insert-chars rest (insert-char ch b)
+
+-- | Whether the first position is at or before the second.
+at-or-before: (Nat, Nat) -> (Nat, Nat) -> Bool
+at-or-before a b = case (a, b) of
+  ((r1, c1), (r2, c2)) -> r1 < r2 || (r1 == r2 && c1 <= c2)
+
+-- | The selection: where it starts and where it ends, in that order. The
+-- end is not included. An anchor at the cursor is no selection.
+selection: Buffer -> Option ((Nat, Nat), (Nat, Nat))
+selection b = case b.anchor of
+  None -> None
+  Some a ->
+    let here = (b.row, at-col b) in
+    if at-or-before a here && at-or-before here a then None
+    else if at-or-before a here then Some (a, here)
+    else Some (here, a)
+
+-- | The selected text, with a newline between lines.
+selected-text: Buffer -> String
+selected-text b = case selection b of
+  None -> ""
+  Some ((sr, sc), (er, ec)) ->
+    let first = line-at sr b.lines in
+    if sr == er then string/slice first sc ec
+    else string/join
+      (append
+        (Cons (string/slice first sc (string/length first))
+          (take (saturating-sub (saturating-sub er sr) 1) (drop (sr + 1) b.lines)))
+        [string/slice (line-at er b.lines) 0 ec])
+      "\n"
+
+-- | Remove the selected text and put the cursor where it was.
+without-selection: Buffer -> Buffer
+without-selection b = case selection b of
+  None -> Buffer { ..b, anchor = None }
+  Some ((sr, sc), (er, ec)) ->
+    let last-line = line-at er b.lines
+        joined = string/concat (string/slice (line-at sr b.lines) 0 sc) (string/slice last-line ec (string/length last-line))
+    in Buffer
+      { ..b, lines = append (take sr b.lines) (Cons joined (drop (er + 1) b.lines))
+      , row = sr, col = sc, anchor = None, dirty = True
+      }
+
+-- | Delete the selection as one undo step.
+cut-selection: Buffer -> Buffer
+cut-selection b = moved (without-selection (remember Erased b))
+
+-- | Insert text at the cursor, in place of the selection if there is
+-- one. Single characters typed in a row are one undo step; a newline,
+-- or text of more than one character such as a paste, is a step of its
+-- own.
+insert-text: String -> Buffer -> Buffer
+insert-text t b =
+  let single = string/length t == 1 && not (t == "\n")
+      ready = case selection b of
+        Some _ -> without-selection (remember Inserted b)
+        None -> if single then before Inserted (Buffer { ..b, anchor = None }) else remember Inserted (Buffer { ..b, anchor = None })
+      done = insert-chars (string/unpack t) ready
+  in if single then Buffer { ..done, last = Inserted } else moved done
+
+-- | Delete the character before the cursor. At the start of a line, join
+-- the line to the one before.
+erase-back: Buffer -> Buffer
+erase-back b = case selection b of
+  Some _ -> cut-selection b
+  None -> erase-back-plain (Buffer { ..b, anchor = None })
+
+erase-back-plain: Buffer -> Buffer
+erase-back-plain b =
+  let line = line-at b.row b.lines
+      c = at-col b
+  in if c > 0 then
+       let kept = string/concat (string/slice line 0 (saturating-sub c 1)) (string/slice line c (string/length line))
+           b1 = before Erased b
+       in Buffer { ..b1, lines = splice b.row [kept] b.lines, col = saturating-sub c 1, dirty = True }
+     else if b.row > 0 then
+       let above = saturating-sub b.row 1
+           prev = line-at above b.lines
+           b1 = before Erased b
+       in Buffer
+         { ..b1, lines = append (take above b.lines) (Cons (string/concat prev line) (drop (b.row + 1) b.lines))
+         , row = above, col = string/length prev, dirty = True
+         }
+     else b
+
+-- | Delete the character at the cursor. At the end of a line, join the
+-- next line to it.
+erase-forward: Buffer -> Buffer
+erase-forward b = case selection b of
+  Some _ -> cut-selection b
+  None -> erase-forward-plain (Buffer { ..b, anchor = None })
+
+erase-forward-plain: Buffer -> Buffer
+erase-forward-plain b =
+  let line = line-at b.row b.lines
+      c = at-col b
+      n = string/length line
+  in if c < n then
+       let kept = string/concat (string/slice line 0 c) (string/slice line (c + 1) n)
+           b1 = before Erased b
+       in Buffer { ..b1, lines = splice b.row [kept] b.lines, col = c, dirty = True }
+     else if b.row + 1 < length-nat b.lines then
+       let b1 = before Erased b in
+       Buffer
+         { ..b1, lines = append (take b.row b.lines) (Cons (string/concat line (line-at (b.row + 1) b.lines)) (drop (b.row + 2) b.lines))
+         , col = c, dirty = True
+         }
+     else b
+
+cursor-left: Buffer -> Buffer
+cursor-left b =
+  let c = at-col b in
+  if c > 0 then Buffer { ..b, col = saturating-sub c 1, last = Moved }
+  else if b.row > 0 then
+    let above = saturating-sub b.row 1 in
+    Buffer { ..b, row = above, col = string/length (line-at above b.lines), last = Moved }
+  else b
+
+cursor-right: Buffer -> Buffer
+cursor-right b =
+  let c = at-col b in
+  if c < string/length (line-at b.row b.lines) then Buffer { ..b, col = c + 1, last = Moved }
+  else if b.row + 1 < length-nat b.lines then Buffer { ..b, row = b.row + 1, col = 0, last = Moved }
+  else b
+
+-- | Move the cursor. Up on the first line goes to its start and down on
+-- the last line goes to its end, so that selecting upward or downward
+-- takes in the whole of those lines. With `extend`, the selection grows or shrinks from
+-- where it began; without, there is no selection afterwards. `page` is
+-- the number of lines a page movement covers.
+move-cursor: Motion -> Bool -> Nat -> Buffer -> Buffer
+move-cursor m extend page b =
+  let from = if extend then
+               (case b.anchor of
+                 Some _ -> b
+                 None -> Buffer { ..b, anchor = Some (b.row, at-col b) })
+             else Buffer { ..b, anchor = None }
+      last-row = saturating-sub (length-nat from.lines) 1
+      to-row = \r -> Buffer { ..from, row = if r > last-row then last-row else r, last = Moved }
+  in case m of
+    ToLeft -> cursor-left from
+    ToRight -> cursor-right from
+    ToUp ->
+      if from.row == 0 then Buffer { ..from, col = 0, last = Moved }
+      else to-row (saturating-sub from.row 1)
+    ToDown ->
+      if from.row >= last-row then Buffer { ..from, col = string/length (line-at last-row from.lines), last = Moved }
+      else to-row (from.row + 1)
+    ToPageUp -> to-row (saturating-sub from.row page)
+    ToPageDown -> to-row (from.row + page)
+    ToLineStart -> Buffer { ..from, col = 0, last = Moved }
+    ToLineEnd -> Buffer { ..from, col = string/length (line-at from.row from.lines), last = Moved }
+    ToTop -> Buffer { ..from, row = 0, col = 0, last = Moved }
+    ToBottom -> Buffer { ..from, row = last-row, col = string/length (line-at last-row from.lines), last = Moved }
+
+-- | The first place `needle` is found in the lines given, looking from
+-- column `off` of the first of them. `row` is the number of that line.
+search-lines: String -> Nat -> Nat -> List String -> Option (Nat, Nat)
+search-lines needle row off ls = case ls of
+  Nil -> None
+  Cons l rest ->
+    let n = string/length l
+        o = smaller off n
+    in case string/substring-index needle (string/slice l o n) of
+      Some i -> Some (row, o + i)
+      None -> search-lines needle (row + 1) 0 rest
+
+-- | The first match at or after a position, going round to the top of
+-- the file if there is none below.
+find-forward: String -> (Nat, Nat) -> List String -> Option (Nat, Nat)
+find-forward needle from ls = case from of
+  (r, c) -> case search-lines needle r c (drop r ls) of
+    Some at -> Some at
+    None -> search-lines needle 0 0 ls
+
+-- | Select the first match at or after a position.
+select-match: String -> (Nat, Nat) -> Buffer -> Option Buffer
+select-match needle from b = case find-forward needle from b.lines of
+  None -> None
+  Some (r, c) -> Some (Buffer { ..b, anchor = Some (r, c), row = r, col = c + string/length needle, last = Moved })
+
+-- | Move `top` so that the cursor's line is among the `rows` lines shown.
+scroll-to-cursor: Nat -> Buffer -> Buffer
+scroll-to-cursor rows b =
+  if b.row < b.top then Buffer { ..b, top = b.row }
+  else if rows > 0 && b.row >= b.top + rows then Buffer { ..b, top = saturating-sub (b.row + 1) rows }
+  else b
+
+-- The editor's pane shows at least this many fewer lines than the
+-- window has rows: its frame, and a hint bar of up to two lines.
+
+-- | A new buffer for a file as read.
+buffer-of: Doc -> Buffer
+buffer-of d = Buffer
+  { lines = (case d.lines of
+      Nil -> [""]
+      ls -> ls)
+  , row = 0, col = 0, top = 0, anchor = None, dirty = False, crlf = d.crlf, final-newline = d.final-newline
+  , base = d.text, conflict = False, undo = [], redo = [], last = Moved
+  }
+
+-- | The text of a buffer as it is written to the file, with the line
+-- endings the file had.
+buffer-text: Buffer -> String
+buffer-text b =
+  let eol = if b.crlf then "\u{d}\n" else "\n"
+      body = string/join b.lines eol
+  in if b.final-newline && not (body == "") then string/concat body eol else body
+
+-- ------------------------------------------------------------------
+-- Git status
+-- ------------------------------------------------------------------
+
+area-key: Bool -> String -> String
+area-key staged path = string/concat (if staged then "S:" else "U:") path
+
+-- | The key of a change in the tables: its area and its path.
+change-key: Change -> String
+change-key c = area-key c.staged c.path
+
+-- | Remove the quotes git puts around a path that has a space in it.
+-- Escapes inside the quotes are not decoded.
+unquote: String -> String
+unquote t =
+  let n = string/length t in
+  if n >= 2 && string/has-prefix "\"" t && string/has-suffix "\"" t then string/slice t 1 (saturating-sub n 1)
+  else t
+
+-- | The path a status line names. A rename is written `old -> new`.
+status-path: String -> String
+status-path text = case string/substring-index " -> " text of
+  Some i -> unquote (string/slice text (i + 4) (string/length text))
+  None -> unquote text
+
+-- | The rows one line of `git status --porcelain=v1` stands for. The line
+-- is `XY path`: X is the status in the index, Y in the working tree.
+status-line: String -> List Change
+status-line line =
+  if string/length line < 4 then []
+  else
+    let x = string/slice line 0 1
+        y = string/slice line 1 2
+        p = status-path (string/slice line 3 (string/length line))
+        in-index = if x == " " || x == "?" then [] else [Change { path = p, staged = True, code = x }]
+        in-tree = if y == " " then [] else [Change { path = p, staged = False, code = y }]
+    in append in-index in-tree
+
+-- | Parse the status text. Staged changes come first.
+parse-status: String -> List Change
+parse-status text =
+  let rows = concat-map status-line (string-lines text) in
+  append (filter (\c -> c.staged) rows) (filter (\c -> not c.staged) rows)
+
+-- ------------------------------------------------------------------
+-- Derived facts
+-- ------------------------------------------------------------------
+
+-- | The thing under the cursor. Actions declare which subjects they apply to.
+data Subject
+  | OnNothing: Subject
+  | OnFile: String -> Subject
+  | OnDir: String -> Subject
+  | OnChange: Change -> Subject
+  | OnText: String -> Subject
+
+-- | The contents shown beside the list: a file, a directory or a diff.
+data Preview
+  | PreviewNone: Preview
+  | PreviewLoading: Preview
+  | PreviewText: List String -> Preview
+  | PreviewDir: Listing -> Preview
+  | PreviewError: String -> Preview
+
+listing-of: String -> State -> Listing
+listing-of path s = case find-row path s.listings of
+  Some l -> l
+  None -> Loading
+
+-- | The listing of the current directory.
+current: State -> Listing
+current s = listing-of s.cwd s
+
+-- | The listing of the current directory's parent. The root has none.
+parent: State -> Listing
+parent s = if s.cwd == "/" then Loaded [] else listing-of (parent-path s.cwd) s
+
+is-hidden: Entry -> Bool
+is-hidden e = string/has-prefix "." e.name
+
+compare-entries: Entry -> Entry -> Ordering
+compare-entries a b =
+  if a.is-dir && not b.is-dir then LT
+  else if b.is-dir && not a.is-dir then GT
+  else
+    let c = string/compare a.name b.name in
+    if c < 0 then LT else if c > 0 then GT else EQ
+
+-- | The entries of a listing as shown: sorted, directories first, hidden
+-- ones left out unless asked for.
+shown: Bool -> Listing -> List Entry
+shown show-hidden l = case l of
+  Loaded es ->
+    let kept = if show-hidden then es else filter (\e -> not (is-hidden e)) es in
+    sort-by compare-entries kept
+  _ -> []
+
+passes: String -> String -> Bool
+passes f text = f == "" || string/has-substring f text
+
+-- | The entries of the current directory that pass the typed filter.
+entries: State -> List Entry
+entries s = filter (\e -> passes s.filter e.name) (shown s.show-hidden (current s))
+
+-- | The changes that pass the typed filter.
+changes: State -> List Change
+changes s = case s.git-status of
+  Some (Ok cs) -> filter (\c -> passes s.filter c.path) cs
+  _ -> []
+
+in-files: State -> Bool
+in-files s = case s.view of
+  FilesView -> True
+  _ -> False
+
+in-git: State -> Bool
+in-git s = case s.view of
+  GitView -> True
+  _ -> False
+
+in-edit: State -> Bool
+in-edit s = case s.view of
+  EditView -> True
+  _ -> False
+
+-- | The buffer the editor shows.
+buffer: State -> Option Buffer
+buffer s = case s.editing of
+  None -> None
+  Some p -> find-row p s.buffers
+
+-- | The paths of the buffers with unsaved changes.
+unsaved: State -> List String
+unsaved s = map (\r -> case r of (p, _) -> p) (filter (\r -> case r of (_, b) -> b.dirty) s.buffers)
+
+-- | The keys of the rows of the focused list.
+row-keys: State -> List String
+row-keys s =
+  if in-files s then map (\e -> e.name) (entries s)
+  else if in-git s then map change-key (changes s)
+  else []
+
+-- | The number of rows in the focused view. In the editor, its lines.
+count: State -> Nat
+count s =
+  if in-edit s then
+    case buffer s of
+      Some b -> length-nat b.lines
+      None -> 0
+  else length-nat (row-keys s)
+
+-- | The row of the cursor: the row with the focused key, or the fallback
+-- row when no row has that key.
+cursor: State -> Nat
+cursor s =
+  let ks = row-keys s
+      named = if in-files s then s.focus else s.git-focus
+      at = if in-files s then s.row else s.git-row
+      fallback = clamp-cursor (length-nat ks) at
+  in if in-edit s then
+       case buffer s of
+         Some b -> b.row
+         None -> 0
+     else case named of
+       None -> fallback
+       Some k -> case index-of k ks of
+         Some i -> i
+         None -> fallback
+
+selected: State -> Option Entry
+selected s = if in-files s then nth (cursor s) (entries s) else None
+
+selected-change: State -> Option Change
+selected-change s = if in-git s then nth (cursor s) (changes s) else None
+
+subject: State -> Subject
+subject s =
+  if in-files s then
+    case selected s of
+      None -> OnNothing
+      Some e ->
+        if e.is-dir then OnDir (join-path s.cwd e.name)
+        else OnFile (join-path s.cwd e.name)
+  else if in-git s then
+    case selected-change s of
+      None -> OnNothing
+      Some c -> OnChange c
+  else
+    case s.editing of
+      Some p -> OnText p
+      None -> OnNothing
+
+preview: State -> Preview
+preview s = case subject s of
+  OnNothing -> PreviewNone
+  OnDir p -> PreviewDir (listing-of p s)
+  OnText _ -> PreviewNone
+  OnFile p -> case find-row p s.files of
+    None -> PreviewLoading
+    Some (Ok d) -> PreviewText d.lines
+    Some (Err why) -> PreviewError why
+  OnChange c ->
+    if c.code == "?" then PreviewError "an untracked file has no diff; stage it to see it"
+    else case find-row (change-key c) s.git-diffs of
+      None -> PreviewLoading
+      Some (Ok ls) -> PreviewText ls
+      Some (Err why) -> PreviewError why
+
+-- | The reads the screen needs.
+wanted: State -> List Effect
+wanted s =
+  if in-files s then
+    let dirs = if s.cwd == "/" then [ReadDir "/"] else [ReadDir s.cwd, ReadDir (parent-path s.cwd)] in
+    case subject s of
+      OnDir p -> append dirs [ReadDir p]
+      OnFile p -> append dirs [ReadFile p]
+      _ -> dirs
+  else if in-edit s then []
+  else
+    case subject s of
+      OnChange c ->
+        if c.code == "?" then [GitStatus s.cwd]
+        else [GitStatus s.cwd, GitDiff s.cwd c.path c.staged]
+      _ -> [GitStatus s.cwd]
+
+-- | The key of an effect in `requested`.
+effect-key: Effect -> String
+effect-key e = case e of
+  ReadDir p -> p
+  ReadFile p -> p
+  GitStatus _ -> "git:status"
+  GitDiff _ p staged -> string/concat "git:diff:" (area-key staged p)
+  StageChange _ p -> string/concat "git:stage:" p
+  UnstageChange _ p -> string/concat "git:unstage:" p
+  CommitChanges _ _ -> "git:commit"
+  WriteFile p _ _ -> string/concat "write:" p
+  SetClipboard _ -> "clipboard"
+
+is-git-key: String -> Bool
+is-git-key k = string/has-prefix "git:" k
+
+-- | The commands waiting to be performed, then the wanted reads that have
+-- not been requested; and the state with both recorded.
+request: State -> (State, List Effect)
+request s =
+  let fresh = filter (\e -> not (any (\k -> k == effect-key e) s.requested)) (wanted s) in
+  ( State { ..s, requested = append (map effect-key fresh) s.requested, commands = [] }
+  , append s.commands fresh
+  )
+
+-- ------------------------------------------------------------------
+-- Preconditions
+-- ------------------------------------------------------------------
+
+has-rows: State -> Result String Unit
+has-rows s =
+  if count s > 0 then Ok ()
+  else if not (s.filter == "") then Err "nothing matches the filter"
+  else if in-files s then Err "the directory is empty"
+  else Err "there are no changes"
+
+-- | Whether any change is staged, whatever the filter shows.
+any-staged: State -> Bool
+any-staged s = case s.git-status of
+  Some (Ok cs) -> any (\c -> c.staged) cs
+  _ -> False
+
+has-field: State -> Bool
+has-field s = case s.field of
+  Some _ -> True
+  None -> False
+
+-- | Whether a file can be opened in the editor: it has a buffer already,
+-- or its contents have been read as text.
+can-open: String -> State -> Result String Unit
+can-open p s = case find-row p s.buffers of
+  Some _ -> Ok ()
+  None -> case find-row p s.files of
+    Some (Ok _) -> Ok ()
+    Some (Err why) -> Err (string/concat "this file cannot be edited: " why)
+    None -> Err "the file is still loading"
+
+has-buffer: State -> Result String Unit
+has-buffer s =
+  if not (in-edit s) then Err "only in the editor"
+  else case buffer s of
+    Some _ -> Ok ()
+    None -> Err "no file is open"
+
+has-selection: State -> Result String Unit
+has-selection s = case has-buffer s of
+  Err why -> Err why
+  Ok _ -> (case buffer s of
+    Some b -> (case selection b of
+      Some _ -> Ok ()
+      None -> Err "no text is selected")
+    None -> Err "no file is open")
+
+-- | Whether an action can run now. `Err` carries the reason, which menus
+-- show beside the unavailable action.
+available: Action -> State -> Result String Unit
+available a s = case a of
+  NavDown _ -> has-rows s
+  NavUp _ -> has-rows s
+  NavTop -> has-rows s
+  NavBottom -> has-rows s
+  NavIn -> case subject s of
+    OnDir _ -> Ok ()
+    OnFile p -> can-open p s
+    OnChange _ -> Err "a change cannot be opened yet"
+    OnText _ -> Err "the file is already open"
+    OnNothing -> Err "nothing is selected"
+  NavOut ->
+    if in-edit s then Ok ()
+    else if in-git s then Err "the git view has no parent"
+    else if s.cwd == "/" then Err "already at the root"
+    else Ok ()
+  FilesToggleHidden -> if in-files s then Ok () else Err "only in the file browser"
+  GitStage -> case subject s of
+    OnChange c -> if c.staged then Err "already staged" else Ok ()
+    _ -> if in-git s then Err "nothing is selected" else Err "only in the git view"
+  GitUnstage -> case subject s of
+    OnChange c -> if c.staged then Ok () else Err "not staged"
+    _ -> if in-git s then Err "nothing is selected" else Err "only in the git view"
+  GitCommit ->
+    if not (in-git s) then Err "only in the git view"
+    else if any-staged s then Ok ()
+    else Err "nothing is staged"
+  FilterStart -> if in-edit s then Err "searching in a file is not built yet" else Ok ()
+  EditSave -> (case has-buffer s of
+    Err why -> Err why
+    Ok _ -> (case buffer s of
+      Some b -> if b.dirty then Ok () else Err "there are no changes to save"
+      None -> Err "no file is open"))
+  EditDiscard -> has-buffer s
+  EditUndo -> (case has-buffer s of
+    Err why -> Err why
+    Ok _ -> (case buffer s of
+      Some b -> (case b.undo of
+        Nil -> Err "there is nothing to undo"
+        _ -> Ok ())
+      None -> Err "no file is open"))
+  EditClose -> (case has-buffer s of
+    Err why -> Err why
+    Ok _ -> (case buffer s of
+      Some b -> if b.dirty then Err "this file has unsaved changes: save or discard them first" else Ok ()
+      None -> Err "no file is open"))
+  SelectAll -> has-buffer s
+  EditCopy -> has-selection s
+  EditCut -> has-selection s
+  EditPaste -> (case has-buffer s of
+    Err why -> Err why
+    Ok _ -> if s.clip == "" then Err "nothing has been copied in desk; use the terminal's paste" else Ok ())
+  EditFind -> has-buffer s
+  FindNext -> (case has-buffer s of
+    Err why -> Err why
+    Ok _ -> if s.find == "" then Err "there is nothing to find yet" else Ok ())
+  EditRedo -> (case has-buffer s of
+    Err why -> Err why
+    Ok _ -> (case buffer s of
+      Some b -> (case b.redo of
+        Nil -> Err "there is nothing to redo"
+        _ -> Ok ())
+      None -> Err "no file is open"))
+  Reload -> Ok ()
+  ViewFiles -> if in-files s then Err "already showing files" else Ok ()
+  ViewGit -> if in-git s then Err "already showing git" else Ok ()
+  ViewEdit ->
+    if in-edit s then Err "already showing the editor"
+    else (case s.editing of
+      Some _ -> Ok ()
+      None -> Err "no file is open")
+  MenuContext -> Ok ()
+  MenuAll -> Ok ()
+  Cancel -> if s.filter == "" && not (has-field s) then Err "nothing to close" else Ok ()
+  TypeText _ -> if has-field s then Ok () else Err "there is nowhere to type"
+  EraseText -> if has-field s then Ok () else Err "there is nowhere to type"
+  TextMove _ _ -> has-buffer s
+  TextDelete -> has-buffer s
+  AppQuit -> case unsaved s of
+    Nil -> Ok ()
+    Cons p _ -> Err (string/concat-all ["unsaved changes in ", basename (from-string p), ": save or discard them first"])
+
+-- ------------------------------------------------------------------
+-- The action table
+-- ------------------------------------------------------------------
+
+-- | The three key layers.
+data Layer
+  | Workspace: Layer
+  | Navigation: Layer
+  | Verb: Layer
+
+-- | Every action a person can choose, with its default arguments. Menus,
+-- the hint bar and the key lookup are all built from this list.
+all-actions: List Action
+all-actions =
+  [ NavDown 1, NavUp 1, NavTop, NavBottom, NavIn, NavOut
+  , FilterStart, FilesToggleHidden, GitStage, GitUnstage, GitCommit, EditSave, EditUndo, EditRedo, EditFind, FindNext, SelectAll, EditCopy, EditCut, EditPaste
+  , EditClose, EditDiscard, Reload
+  , ViewFiles, ViewGit, ViewEdit, MenuContext, MenuAll, Cancel, AppQuit
+  ]
+
+name: Action -> String
+name a = case a of
+  NavDown _ -> "nav.down"
+  NavUp _ -> "nav.up"
+  NavTop -> "nav.top"
+  NavBottom -> "nav.bottom"
+  NavIn -> "nav.in"
+  NavOut -> "nav.out"
+  FilesToggleHidden -> "files.toggle-hidden"
+  GitStage -> "git.stage"
+  GitUnstage -> "git.unstage"
+  GitCommit -> "git.commit"
+  FilterStart -> "list.filter"
+  EditSave -> "edit.save"
+  EditDiscard -> "edit.discard"
+  EditUndo -> "edit.undo"
+  EditRedo -> "edit.redo"
+  EditClose -> "edit.close"
+  SelectAll -> "edit.select-all"
+  EditCopy -> "edit.copy"
+  EditCut -> "edit.cut"
+  EditPaste -> "edit.paste"
+  EditFind -> "edit.find"
+  FindNext -> "edit.find-next"
+  TextMove _ _ -> "text.move"
+  Reload -> "view.reload"
+  ViewFiles -> "view.files"
+  ViewGit -> "view.git"
+  ViewEdit -> "view.edit"
+  MenuContext -> "menu.context"
+  MenuAll -> "menu.all"
+  Cancel -> "app.cancel"
+  TypeText _ -> "text.type"
+  EraseText -> "text.erase"
+  TextDelete -> "text.delete"
+  AppQuit -> "app.quit"
+
+title: Action -> String
+title a = case a of
+  NavDown _ -> "Move down"
+  NavUp _ -> "Move up"
+  NavTop -> "Go to the first row"
+  NavBottom -> "Go to the last row"
+  NavIn -> "Open, or start typing in a file"
+  NavOut -> "Go out: to the parent directory, or from a file to the files"
+  FilesToggleHidden -> "Show or hide hidden files"
+  GitStage -> "Stage this change"
+  GitUnstage -> "Unstage this change"
+  GitCommit -> "Commit the staged changes"
+  FilterStart -> "Filter this list"
+  EditSave -> "Save this file"
+  EditDiscard -> "Close this file, discarding unsaved changes"
+  EditUndo -> "Undo"
+  EditRedo -> "Redo"
+  EditClose -> "Close this file"
+  SelectAll -> "Select everything"
+  EditCopy -> "Copy the selection"
+  EditCut -> "Cut the selection"
+  EditPaste -> "Paste what was copied in desk"
+  EditFind -> "Find in this file"
+  FindNext -> "Find the next match"
+  TextMove _ _ -> "Move the cursor"
+  Reload -> "Reload"
+  ViewFiles -> "Show the file browser"
+  ViewGit -> "Show git changes"
+  ViewEdit -> "Show the open file"
+  MenuContext -> "What can I do here?"
+  MenuAll -> "All actions"
+  Cancel -> "Close, or clear the filter"
+  TypeText _ -> "Type"
+  EraseText -> "Erase"
+  TextDelete -> "Delete the next character"
+  AppQuit -> "Quit"
+
+-- | A short label for the hint bar.
+hint: Action -> State -> String
+hint a s = case a of
+  NavDown _ -> "down"
+  NavUp _ -> "up"
+  NavTop -> "first"
+  NavBottom -> "last"
+  NavIn -> if in-edit s then "type" else "open"
+  NavOut -> if in-edit s then "files" else "parent"
+  FilesToggleHidden -> "hidden"
+  GitStage -> "stage"
+  GitUnstage -> "unstage"
+  GitCommit -> "commit"
+  FilterStart -> "filter"
+  EditSave -> "save"
+  EditDiscard -> "discard"
+  EditUndo -> "undo"
+  EditRedo -> "redo"
+  EditClose -> "close"
+  SelectAll -> "select all"
+  EditCopy -> "copy"
+  EditCut -> "cut"
+  EditPaste -> "paste"
+  EditFind -> "find"
+  FindNext -> "next"
+  TextMove _ _ -> "move"
+  Reload -> "reload"
+  ViewFiles -> "files"
+  ViewGit -> "git"
+  ViewEdit -> "edit"
+  MenuContext -> "menu"
+  MenuAll -> "all"
+  Cancel -> "clear"
+  TypeText _ -> "type"
+  EraseText -> "erase"
+  TextDelete -> "delete"
+  AppQuit -> "quit"
+
+layer: Action -> Layer
+layer a = case a of
+  NavDown _ -> Navigation
+  NavUp _ -> Navigation
+  NavTop -> Navigation
+  NavBottom -> Navigation
+  NavIn -> Navigation
+  NavOut -> Navigation
+  FilesToggleHidden -> Verb
+  GitStage -> Verb
+  GitUnstage -> Verb
+  GitCommit -> Verb
+  FilterStart -> Navigation
+  EditSave -> Verb
+  EditDiscard -> Verb
+  EditUndo -> Verb
+  EditRedo -> Verb
+  EditClose -> Verb
+  SelectAll -> Verb
+  EditCopy -> Verb
+  EditCut -> Verb
+  EditPaste -> Verb
+  EditFind -> Navigation
+  FindNext -> Navigation
+  TextMove _ _ -> Navigation
+  Reload -> Verb
+  ViewFiles -> Workspace
+  ViewGit -> Workspace
+  ViewEdit -> Workspace
+  MenuContext -> Workspace
+  MenuAll -> Workspace
+  Cancel -> Workspace
+  TypeText _ -> Workspace
+  EraseText -> Workspace
+  TextDelete -> Verb
+  AppQuit -> Workspace
+
+-- | The keys bound to an action. The first is the one shown in menus
+-- and the hint bar. A bare character acts only where there is no text
+-- cursor; the other keys work everywhere.
+keys: Action -> List String
+keys a = case a of
+  NavDown _ -> ["j", "down"]
+  NavUp _ -> ["k", "up"]
+  NavTop -> ["g", "home"]
+  NavBottom -> ["G", "shift+g", "end"]
+  NavIn -> ["l", "right", "enter"]
+  NavOut -> ["h", "left"]
+  FilesToggleHidden -> ["."]
+  GitStage -> ["s"]
+  GitUnstage -> ["u"]
+  GitCommit -> ["c"]
+  FilterStart -> ["/"]
+  EditSave -> ["ctrl+s"]
+  EditDiscard -> ["ctrl+shift+w"]
+  EditUndo -> ["ctrl+z"]
+  EditRedo -> ["ctrl+y", "ctrl+shift+z"]
+  EditClose -> ["ctrl+w"]
+  SelectAll -> ["ctrl+a"]
+  EditCopy -> ["ctrl+c"]
+  EditCut -> ["ctrl+x"]
+  EditPaste -> ["ctrl+v"]
+  EditFind -> ["ctrl+f"]
+  FindNext -> ["ctrl+g"]
+  TextMove _ _ -> []
+  Reload -> ["r", "ctrl+r"]
+  ViewFiles -> ["1", "ctrl+1"]
+  ViewGit -> ["2", "ctrl+2"]
+  ViewEdit -> ["3", "ctrl+3"]
+  MenuContext -> ["space", "ctrl+space"]
+  MenuAll -> ["?", "shift+/", "ctrl+p"]
+  Cancel -> ["esc"]
+  TypeText _ -> []
+  EraseText -> ["backspace"]
+  TextDelete -> []
+  AppQuit -> ["q", "ctrl+q"]
+
+-- | Whether an action belongs to the view being shown. Most belong to
+-- every view.
+in-view: Action -> State -> Bool
+in-view a s = case a of
+  FilesToggleHidden -> in-files s
+  NavOut -> not (in-git s)
+  FilterStart -> not (in-edit s)
+  GitStage -> in-git s
+  GitUnstage -> in-git s
+  GitCommit -> in-git s
+  EditSave -> in-edit s
+  EditDiscard -> in-edit s
+  EditUndo -> in-edit s
+  EditRedo -> in-edit s
+  EditClose -> in-edit s
+  SelectAll -> in-edit s
+  EditCopy -> in-edit s
+  EditCut -> in-edit s
+  EditPaste -> in-edit s
+  EditFind -> in-edit s
+  FindNext -> in-edit s
+  _ -> True
+
+first-key: Action -> String
+first-key a = case keys a of
+  Cons k _ -> k
+  Nil -> ""
+
+has-key: String -> Action -> Bool
+has-key k a = any (\x -> x == k) (keys a)
+
+find-action: (Action -> Bool) -> List Action -> Option Action
+find-action p acts = case acts of
+  Nil -> None
+  Cons a rest -> if p a then Some a else find-action p rest
+
+-- | Whether characters type now: a field is focused or a menu is open.
+typing: State -> Bool
+typing s = case s.menu of
+  Some _ -> True
+  None -> has-field s
+
+-- | The text a key types, if it is a character key.
+typed: String -> Option String
+typed k =
+  if k == "space" then Some " "
+  else if string/length k == 1 then Some k
+  else if string/has-prefix "shift+" k && string/length k == 7 then
+    Some (string/pack (map char/to-upper-ascii (string/unpack (string/slice k 6 7))))
+  else None
+
+-- | A chord with Command is the same chord with Control, so that either
+-- works where the terminal passes Command on.
+with-control: String -> String
+with-control k =
+  if string/has-prefix "super+" k then string/concat "ctrl+" (string/slice k 6 (string/length k))
+  else k
+
+bound: String -> Option Action
+bound k = find-action (has-key (with-control k)) (Cons EraseText all-actions)
+
+-- | Whether characters go into the text of the open file.
+typing-text: State -> Bool
+typing-text s = case s.menu of
+  Some _ -> False
+  None -> (case s.field of
+    Some TextField -> True
+    _ -> False)
+
+without-prefix: String -> String -> String
+without-prefix lead k =
+  if string/has-prefix lead k then string/slice k (string/length lead) (string/length k) else k
+
+-- | The movement an arrow or a paging key makes. With Control (or
+-- Command), left and right go to the ends of the line and up and down to
+-- the ends of the file.
+motion-of: String -> Bool -> Option Motion
+motion-of k far =
+  if k == "left" then Some (if far then ToLineStart else ToLeft)
+  else if k == "right" then Some (if far then ToLineEnd else ToRight)
+  else if k == "up" then Some (if far then ToTop else ToUp)
+  else if k == "down" then Some (if far then ToBottom else ToDown)
+  else if k == "home" then Some (if far then ToTop else ToLineStart)
+  else if k == "end" then Some (if far then ToBottom else ToLineEnd)
+  else if k == "pgup" then Some ToPageUp
+  else if k == "pgdown" then Some ToPageDown
+  else None
+
+-- | What the keys that edit and move within text do in the open file.
+-- Shift with a movement key extends the selection.
+text-key: String -> Option Action
+text-key key =
+  let k = with-control key
+      far = string/has-prefix "ctrl+" k
+      k2 = without-prefix "ctrl+" k
+      extend = string/has-prefix "shift+" k2
+      k3 = without-prefix "shift+" k2
+  in if k == "enter" then Some (TypeText "\n")
+     else if k == "tab" then Some (TypeText "  ")
+     else if k == "delete" then Some TextDelete
+     else case motion-of k3 far of
+       Some m -> Some (TextMove m extend)
+       None -> None
+
+-- | The action a key stands for. Where characters type, a character key
+-- types and the other keys keep their bindings. In the text of a file,
+-- the keys that move within a line and `enter` belong to the text.
+key-action: String -> State -> Option Action
+key-action k s =
+  if typing s then
+    case (if typing-text s then text-key k else None) of
+      Some a -> Some a
+      None -> (case typed k of
+        Some t -> Some (TypeText t)
+        None -> bound k)
+  else bound k
+
+-- ------------------------------------------------------------------
+-- Menus
+-- ------------------------------------------------------------------
+
+-- | Whether an action concerns the thing under the cursor.
+concerns: Action -> State -> Bool
+concerns a s = case layer a of
+  Workspace -> False
+  Verb -> in-view a s
+  Navigation -> in-view a s && (case a of
+    NavIn -> (case subject s of
+      OnNothing -> False
+      _ -> True)
+    _ -> True)
+
+matches: String -> Action -> Bool
+matches f a =
+  f == "" || string/has-substring f (name a) || string/has-substring f (title a)
+
+-- | The rows of an open menu: each action with whether it can run now.
+menu-items: Menu -> State -> List (Action, Result String Unit)
+menu-items m s =
+  let scoped = case m.kind of
+        AllMenu -> all-actions
+        ContextMenu -> filter (\a -> concerns a s) all-actions
+      kept = filter (matches m.filter) scoped
+  in map (\a -> (a, available a s)) kept
+
+-- ------------------------------------------------------------------
+-- Step
+-- ------------------------------------------------------------------
+
+-- | The first state and the reads it needs.
+start: String -> (State, List Effect)
+start dir = request (initial dir)
+
+-- | Change the base facts, then request whatever the screen now needs.
+step: Msg -> State -> (State, List Effect)
+step msg s = request (change msg s)
+
+-- | Forget that the git reads were requested, so they are read again.
+-- The rows already known stay on screen until the new ones arrive.
+stale-git: State -> State
+stale-git s = State { ..s, requested = filter (\k -> not (is-git-key k)) s.requested, git-diffs = [] }
+
+-- | The change a message makes to the base facts.
+change: Msg -> State -> State
+change msg s = case msg of
+  Resized w h -> State { ..s, width = w, height = h }
+  DirRead path res -> State { ..s, listings = put path (to-listing res) s.listings }
+  FileRead path res -> refresh-buffer path (State { ..s, files = put path (to-doc res) s.files })
+  FileWritten path res -> (case res of
+    Err why -> State { ..s, message = string/concat "not saved: " why }
+    Ok _ -> saved path s)
+  FileConflict path -> conflicted path s
+  Settled -> s
+  Pasted t -> if typing s then run-action (TypeText t) s else State { ..s, message = "there is nowhere to paste" }
+  GitStatusRead res -> State { ..s, git-status = Some (to-changes res) }
+  GitDiffRead key res -> State { ..s, git-diffs = put key (to-lines res) s.git-diffs }
+  GitDone res -> case res of
+    Ok what -> stale-git (State { ..s, notice = what })
+    Err why -> stale-git (State { ..s, message = why })
+  Act a -> run-action a s
+  Pressed k -> case key-action k s of
+    Some a -> run-action a s
+    None -> State { ..s, message = string/concat k " is not bound" }
+
+to-listing: Result String (List Entry) -> Listing
+to-listing res = case res of
+  Ok es -> Loaded es
+  Err why -> Unreadable why
+
+to-changes: Result String String -> Result String (List Change)
+to-changes res = case res of
+  Ok text -> Ok (parse-status text)
+  Err why -> Err why
+
+to-doc: Result String String -> Result String Doc
+to-doc res = case res of
+  Err why -> Err why
+  Ok text ->
+    let raw = string-lines text in
+    Ok (Doc
+      { text = text
+      , lines = map strip-cr raw
+      , crlf = any (\l -> string/has-suffix "\u{d}" l) raw
+      , final-newline = string/has-suffix "\n" text
+      })
+
+unsaved-snap: Snap -> Snap
+unsaved-snap sn = Snap { ..sn, dirty = True }
+
+-- | A file was read that has a buffer. If the file no longer holds what
+-- the buffer was made from, a buffer with no unsaved changes takes the
+-- new contents, keeping its place; one with unsaved changes is left
+-- alone, and the person is told.
+refresh-buffer: String -> State -> State
+refresh-buffer path s = case (find-row path s.buffers, find-row path s.files) of
+  (Some b, Some (Ok d)) ->
+    if d.text == b.base then s
+    else if b.dirty then
+      State { ..s, notice = string/concat (basename (from-string path)) " changed on disk; your changes are kept" }
+    else
+      let fresh = buffer-of d
+          row = clamp-cursor (length-nat fresh.lines) b.row
+      in State
+        { ..s, buffers = put path (Buffer { ..fresh, row = row, col = b.col, top = smaller b.top row }) s.buffers
+        , notice = string/concat (basename (from-string path)) " changed on disk; reloaded"
+        }
+  _ -> s
+
+-- | The reads to repeat from time to time, so that what is shown follows
+-- what is on disk: everything the screen needs, and the open file.
+watching: State -> List Effect
+watching s =
+  let open = case s.editing of
+        Some p -> (case find-row p s.buffers of
+          Some _ -> [ReadFile p]
+          None -> [])
+        None -> []
+  in append (wanted s) (filter (\e -> not (any (\w -> effect-key w == effect-key e) (wanted s))) open)
+
+-- | A file was written: its buffer has no unsaved changes, though every
+-- undo step now differs from the file; the browser's copy of it is the
+-- buffer's text; and git's facts are out of date.
+saved: String -> State -> State
+saved path s = case find-row path s.buffers of
+  None -> s
+  Some b ->
+    let text = buffer-text b
+        doc = Doc { text = text, lines = b.lines, crlf = b.crlf, final-newline = b.final-newline }
+        b2 = Buffer
+          { ..b, dirty = False, base = text, conflict = False
+          , undo = map unsaved-snap b.undo, redo = map unsaved-snap b.redo
+          }
+    in stale-git (State
+      { ..s, buffers = put path b2 s.buffers, files = put path (Ok doc) s.files
+      , notice = string/concat "saved " (basename (from-string path))
+      })
+
+-- | Forget what was read of a file, so that it is read again.
+forget-file: String -> State -> State
+forget-file path s = State
+  { ..s, files = filter (\r -> case r of (k, _) -> not (k == path)) s.files
+  , requested = filter (\k -> not (k == path)) s.requested
+  }
+
+-- | A save found that the file on disk is not what was read. Nothing was
+-- written. The next save overwrites the file.
+conflicted: String -> State -> State
+conflicted path s = case find-row path s.buffers of
+  None -> s
+  Some b -> forget-file path (State
+    { ..s, buffers = put path (Buffer { ..b, conflict = True }) s.buffers
+    , message = "not saved: the file changed on disk. Save again to overwrite it"
+    })
+
+to-lines: Result String String -> Result String (List String)
+to-lines res = case res of
+  Ok text -> Ok (map strip-cr (string-lines text))
+  Err why -> Err why
+
+strip-cr: String -> String
+strip-cr l = if string/has-suffix "\u{d}" l then drop-last l else l
+
+-- | Run an action if its precondition holds; otherwise say why not.
+run-action: Action -> State -> State
+run-action a s0 =
+  let s = State { ..s0, notice = "" } in
+  case s.menu of
+  Some m -> act-menu a m (State { ..s, message = "" })
+  None -> case s.field of
+    Some f -> act-field a f (State { ..s, message = "" })
+    None -> run-closed a s
+
+-- | Run an action with no menu open.
+run-closed: Action -> State -> State
+run-closed a s = case available a s of
+  Err why -> State { ..s, message = why }
+  Ok _ -> act a (State { ..s, message = "" })
+
+-- | Focus a row of the focused list.
+set-focus: Option String -> Nat -> State -> State
+set-focus named at s =
+  if in-files s then State { ..s, focus = named, row = at }
+  else State { ..s, git-focus = named, git-row = at }
+
+-- | Change the open buffer, then scroll so its cursor is in view.
+edit: (Buffer -> Buffer) -> State -> State
+edit f s = case s.editing of
+  None -> s
+  Some p -> case find-row p s.buffers of
+    None -> s
+    Some b -> State { ..s, buffers = put p (scroll-to-cursor (saturating-sub s.height 4) (f b)) s.buffers }
+
+-- | Put the cursor on a row.
+move-to: Nat -> State -> State
+move-to c s =
+  if in-edit s then edit (\b -> Buffer { ..b, row = clamp-cursor (length-nat b.lines) c, anchor = None, last = Moved }) s
+  else
+    let ks = row-keys s
+        c2 = clamp-cursor (length-nat ks) c
+    in set-focus (nth c2 ks) c2 s
+
+-- | Show a file in the editor, making its buffer from the contents read
+-- for the preview if it has none.
+open-file: String -> State -> State
+open-file p s =
+  let shown-in = State { ..s, view = EditView, editing = Some p, filter = "", field = Some TextField } in
+  case find-row p s.buffers of
+    Some _ -> shown-in
+    None -> case find-row p s.files of
+      Some (Ok d) -> State { ..shown-in, buffers = put p (buffer-of d) s.buffers }
+      _ -> s
+
+-- | Show another directory. Cached listings stay on screen while fresh
+-- ones are read; cached file contents and git facts are dropped.
+go-to: String -> Option String -> State -> State
+go-to dir named s = State
+  { ..s, cwd = dir, focus = named, row = 0, filter = "", field = None, requested = [], files = []
+  , git-status = None, git-diffs = [], git-focus = None, git-row = 0
+  }
+
+-- | Change the typed filter, keeping the focused row if it still passes.
+set-filter: String -> State -> State
+set-filter f s =
+  let named = nth (cursor s) (row-keys s) in
+  set-focus named 0 (State { ..s, filter = f })
+
+open-menu: MenuKind -> State -> State
+open-menu k s = State { ..s, menu = Some (Menu { kind = k, filter = "", cursor = 0 }) }
+
+-- | An action while no menu is open.
+act: Action -> State -> State
+act a s = case a of
+  NavDown n -> move-to (cursor s + n) s
+  NavUp n -> move-to (saturating-sub (cursor s) n) s
+  NavTop -> move-to 0 s
+  NavBottom -> move-to (saturating-sub (count s) 1) s
+  NavIn -> case subject s of
+    OnDir p -> go-to p None s
+    OnFile p -> open-file p s
+    _ -> s
+  NavOut ->
+    if in-edit s then State { ..s, view = FilesView, field = None }
+    else go-to (parent-path s.cwd) (Some (basename (from-string s.cwd))) s
+  FilesToggleHidden ->
+    let named = nth (cursor s) (row-keys s) in
+    State { ..s, focus = named, row = cursor s, show-hidden = not s.show-hidden }
+  GitStage -> case subject s of
+    OnChange c -> State { ..s, commands = append s.commands [StageChange s.cwd c.path] }
+    _ -> s
+  GitUnstage -> case subject s of
+    OnChange c -> State { ..s, commands = append s.commands [UnstageChange s.cwd c.path] }
+    _ -> s
+  GitCommit -> State { ..s, field = Some CommitField }
+  FilterStart -> State { ..s, field = Some FilterField }
+  EditSave -> (case s.editing of
+    Some p -> (case find-row p s.buffers of
+      Some b -> State
+        { ..s, commands = append s.commands
+            [WriteFile p (buffer-text b) (if b.conflict then None else Some b.base)]
+        }
+      None -> s)
+    None -> s)
+  EditDiscard -> close-file s
+  EditClose -> close-file s
+  SelectAll -> edit (\b -> move-cursor ToBottom True 0 (Buffer { ..b, anchor = Some (0, 0) })) s
+  EditCopy -> copy-selection s
+  EditCut -> edit cut-selection (copy-selection s)
+  EditPaste -> edit (insert-text s.clip) s
+  EditFind -> State { ..s, field = Some FindField, find = "" }
+  FindNext -> seek False s
+  EditUndo -> edit undo-step s
+  EditRedo -> edit redo-step s
+  Reload -> State { ..s, requested = [], files = [], git-diffs = [] }
+  ViewFiles -> State { ..s, view = FilesView, filter = "", field = None }
+  ViewGit -> stale-git (State { ..s, view = GitView, filter = "", field = None })
+  ViewEdit -> State { ..s, view = EditView, filter = "", field = Some TextField }
+  MenuContext -> open-menu ContextMenu s
+  MenuAll -> open-menu AllMenu s
+  Cancel -> set-filter "" s
+  TypeText _ -> s
+  EraseText -> s
+  TextMove m extend -> edit (move-cursor m extend (saturating-sub s.height 5)) s
+  TextDelete -> edit erase-forward s
+  AppQuit -> State { ..s, quit = True }
+
+-- | Close the open file and go back to the files. The file is read
+-- again, so that the browser shows what is on disk.
+close-file: State -> State
+close-file s = case s.editing of
+  Some p -> forget-file p (State
+    { ..s, view = FilesView, field = None, editing = None
+    , buffers = filter (\r -> case r of (k, _) -> not (k == p)) s.buffers
+    })
+  None -> s
+
+-- | Keep the selected text, and ask for it to be put on the system's
+-- clipboard.
+copy-selection: State -> State
+copy-selection s = case buffer s of
+  None -> s
+  Some b ->
+    let text = selected-text b in
+    State { ..s, clip = text, commands = append s.commands [SetClipboard text], notice = "copied" }
+
+-- | Select the next match of the text to find. `here` looks from the
+-- start of the selection, so that a match stays selected while more of
+-- it is typed; otherwise from the cursor, which is past the match.
+seek: Bool -> State -> State
+seek here s = case buffer s of
+  None -> s
+  Some b ->
+    if s.find == "" then edit (\x -> Buffer { ..x, anchor = None }) s
+    else
+      let from = case (here, selection b) of
+            (True, Some (start, _)) -> start
+            _ -> (b.row, at-col b)
+      in case select-match s.find from b of
+        Some found -> edit (\_ -> found) s
+        None -> State { ..s, message = string/concat "not found: " s.find }
+
+-- | The first line of a text, for a field that holds one line.
+first-line: String -> String
+first-line t = case string-lines t of
+  Cons l _ -> strip-cr l
+  Nil -> ""
+
+-- | An action while a field is focused. Typing changes the field's text,
+-- `nav.in` accepts it and `app.cancel` leaves it. Leaving the filter
+-- clears it; leaving the commit message keeps the draft.
+act-field: Action -> Field -> State -> State
+act-field a f s = case a of
+  TypeText t -> (case f of
+    FilterField -> set-filter (string/concat s.filter (first-line t)) s
+    CommitField -> State { ..s, draft = string/concat s.draft (first-line t) }
+    FindField -> seek True (State { ..s, find = string/concat s.find (first-line t) })
+    TextField -> edit (insert-text t) s)
+  EraseText -> (case f of
+    FilterField -> set-filter (drop-last s.filter) s
+    CommitField -> State { ..s, draft = drop-last s.draft }
+    FindField -> seek True (State { ..s, find = drop-last s.find })
+    TextField -> edit erase-back s)
+  Cancel -> (case f of
+    FilterField -> set-filter "" (State { ..s, field = None })
+    CommitField -> State { ..s, field = None }
+    FindField -> State { ..s, field = Some TextField }
+    TextField -> edit moved (State { ..s, view = FilesView, field = None }))
+  NavIn -> (case f of
+    TextField -> s
+    FindField -> seek False s
+    FilterField -> State { ..s, field = None }
+    CommitField ->
+      if is-blank s.draft then State { ..s, message = "the commit message is empty" }
+      else if not (any-staged s) then State { ..s, message = "nothing is staged" }
+      else State
+        { ..s, field = None, draft = ""
+        , commands = append s.commands [CommitChanges s.cwd s.draft]
+        })
+  NavOut -> s
+  FilterStart -> s
+  GitCommit -> s
+  MenuContext -> open-menu ContextMenu s
+  MenuAll -> open-menu AllMenu s
+  _ -> run-closed a s
+
+set-menu-cursor: Nat -> Menu -> State -> State
+set-menu-cursor c m s =
+  let n = length-nat (menu-items m s) in
+  State { ..s, menu = Some (Menu { ..m, cursor = clamp-cursor n c }) }
+
+set-menu-filter: String -> Menu -> State -> State
+set-menu-filter f m s = State { ..s, menu = Some (Menu { ..m, filter = f, cursor = 0 }) }
+
+-- | An action while a menu is open. The navigation actions move within
+-- the menu, typing filters it, and `nav.in` runs the chosen row.
+act-menu: Action -> Menu -> State -> State
+act-menu a m s = case a of
+  NavDown n -> set-menu-cursor (m.cursor + n) m s
+  NavUp n -> set-menu-cursor (saturating-sub m.cursor n) m s
+  NavTop -> set-menu-cursor 0 m s
+  NavBottom -> set-menu-cursor (saturating-sub (length-nat (menu-items m s)) 1) m s
+  NavOut -> State { ..s, menu = None }
+  Cancel -> State { ..s, menu = None }
+  NavIn -> case nth m.cursor (menu-items m s) of
+    None -> s
+    Some (chosen, can) -> case can of
+      Err why -> State { ..s, message = why }
+      Ok _ -> act chosen (State { ..s, menu = None })
+  TypeText t -> set-menu-filter (string/concat m.filter t) m s
+  EraseText -> set-menu-filter (drop-last m.filter) m s
+  MenuContext -> open-menu ContextMenu s
+  MenuAll -> open-menu AllMenu s
+  _ -> run-closed a (State { ..s, menu = None })

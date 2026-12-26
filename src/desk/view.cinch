@@ -1,0 +1,543 @@
+-- | desk/view: draw a state as text.
+--
+-- `render` is pure. It returns exactly `height` lines, each `width`
+-- columns wide, so the result can be compared in tests.
+
+import algebra/arithmetic
+import data/bool
+import data/char as char
+import data/list hiding (reverse)
+import data/nat
+import data/option hiding (map)
+import data/path (basename, from-string)
+import data/result hiding (from, map)
+import data/string as string
+import relation/eq
+import relation/ord
+import terminal-ui/ansi (pad-right, truncate, visible-width)
+import terminal-ui/color (ansi)
+import terminal-ui/style (apply-inline, bg, bold, faint, fg, reverse)
+import terminal-ui/style as style
+import desk/core (
+  Action, AllMenu, Buffer, Cancel, Change, CommitField, ContextMenu, FilterField, FilterStart, OnText,
+  TextField, FindField, ViewEdit, at-col, buffer, selection, in-edit, in-git, Entry, Listing, Loaded, Loading, Menu, NavBottom,
+  NavDown, NavIn, NavTop, NavUp, Navigation, OnChange, OnDir, OnFile, OnNothing, Preview, PreviewDir, PreviewError,
+  PreviewLoading, PreviewNone, PreviewText, Reload, State, Unreadable, Verb, ViewFiles, ViewGit,
+  Workspace, all-actions, available, changes, current, cursor, entries, first-key, hint, in-files,
+  in-view, layer, menu-items, name, parent, preview, shown, subject, title
+)
+
+-- ------------------------------------------------------------------
+-- Text helpers
+-- ------------------------------------------------------------------
+
+-- | Replace control characters, so file contents cannot send escape
+-- sequences to the terminal. A tab becomes one space.
+clean-char: Char -> Char
+clean-char c =
+  let n = char/code c in
+  if n < 32 || n == 127 then ' ' else c
+
+clean: String -> String
+clean t = string/pack (map clean-char (string/unpack t))
+
+-- | Cut or pad text to exactly `w` columns.
+fit: Nat -> String -> String
+fit w t = pad-right w (truncate w "…" t)
+
+-- | Keep the end of a text that is too wide, such as a long path.
+fit-tail: Nat -> String -> String
+fit-tail w t =
+  let n = string/length t in
+  if n <= w then t
+  else string/concat "…" (string/slice t (saturating-sub n (saturating-sub w 1)) n)
+
+dim: String -> String
+dim t = apply-inline (style/new |> faint True) t
+
+strong: String -> String
+strong t = apply-inline (style/new |> bold True) t
+
+chosen: String -> String
+chosen t = apply-inline (style/new |> reverse True) t
+
+dir-colour: String -> String
+dir-colour t = apply-inline (style/new |> bold True |> fg (ansi 4)) t
+
+warn: String -> String
+warn t = apply-inline (style/new |> fg (ansi 3)) t
+
+added: String -> String
+added t = apply-inline (style/new |> fg (ansi 2)) t
+
+removed: String -> String
+removed t = apply-inline (style/new |> fg (ansi 1)) t
+
+hunk: String -> String
+hunk t = apply-inline (style/new |> fg (ansi 6)) t
+
+key-colour: String -> String
+key-colour t = apply-inline (style/new |> bold True |> fg (ansi 6)) t
+
+blank-lines: Nat -> Nat -> List String
+blank-lines n w = replicate n (string/repeat w " ")
+
+-- | Exactly `n` lines: cut the list or add blank lines of width `w`.
+fit-lines: Nat -> Nat -> List String -> List String
+fit-lines n w ls =
+  let got = take n ls
+      missing = saturating-sub n (length-nat got)
+  in append got (blank-lines missing w)
+
+-- ------------------------------------------------------------------
+-- Panes
+-- ------------------------------------------------------------------
+
+-- | A framed pane `w` columns by `h` rows with a title in its top edge.
+-- `body` holds the inner lines, each already `w - 2` columns wide.
+pane: String -> Nat -> Nat -> List String -> List String
+pane heading w h body =
+  let inner = saturating-sub w 2
+      label = truncate (saturating-sub inner 3) "…" (string/concat-all [" ", heading, " "])
+      fill = saturating-sub inner (1 + visible-width label)
+      top = string/concat-all ["╭─", label, string/repeat fill "─", "╮"]
+      bottom = string/concat-all ["╰", string/repeat inner "─", "╯"]
+      rows = fit-lines (saturating-sub h 2) inner body
+      framed = map (\l -> string/concat-all ["│", l, "│"]) rows
+  in append (Cons top framed) [bottom]
+
+entry-label: Entry -> String
+entry-label e = if e.is-dir then string/concat (clean e.name) "/" else clean e.name
+
+entry-row: Nat -> Bool -> Entry -> String
+entry-row w is-chosen e =
+  let text = fit w (string/concat " " (entry-label e)) in
+  if is-chosen then chosen text
+  else if e.is-dir then dir-colour text
+  else text
+
+-- | The first row to show so that row `cursor` stays in view.
+scroll-offset: Nat -> Nat -> Nat -> Nat
+scroll-offset rows total cursor =
+  if total <= rows then 0
+  else
+    let half = rows / 2
+        wanted = saturating-sub cursor half
+        last = saturating-sub total rows
+    in if wanted > last then last else wanted
+
+entry-rows-from: Nat -> Nat -> Option Nat -> List Entry -> List String
+entry-rows-from w i mark es = case es of
+  Nil -> Nil
+  Cons e rest ->
+    let is-chosen = case mark of
+          Some m -> m == i
+          None -> False
+    in Cons (entry-row w is-chosen e) (entry-rows-from w (i + 1) mark rest)
+
+-- | The rows of a list of entries, scrolled to keep the marked row in view.
+entry-rows: Nat -> Nat -> Option Nat -> List Entry -> List String
+entry-rows w rows mark es =
+  let total = length-nat es
+      at = case mark of
+        Some m -> m
+        None -> 0
+      off = scroll-offset rows total at
+  in take rows (drop off (entry-rows-from w 0 mark es))
+
+note: Nat -> String -> List String
+note w t = [fit w (dim (string/concat " " t))]
+
+listing-rows: Nat -> Nat -> Bool -> Option String -> Listing -> List String
+listing-rows w rows show-hidden mark-name l = case l of
+  Loading -> note w "loading…"
+  Unreadable why -> note w why
+  Loaded _ ->
+    let es = shown show-hidden l
+        mark = case mark-name of
+          Some n -> find-index (\e -> e.name == n) es
+          None -> None
+    in case es of
+      Nil -> note w "empty"
+      _ -> entry-rows w rows mark es
+
+-- | The rows of the current directory: its entries that pass the filter.
+current-rows: Nat -> Nat -> State -> List String
+current-rows w rows s = case current s of
+  Loading -> note w "loading…"
+  Unreadable why -> note w why
+  Loaded _ -> case entries s of
+    Nil -> note w (if s.filter == "" then "empty" else "nothing matches the filter")
+    es -> entry-rows w rows (Some (cursor s)) es
+
+diff-line: Nat -> String -> String
+diff-line w l =
+  let text = fit w (string/concat " " (clean l)) in
+  if string/has-prefix "+++" l || string/has-prefix "---" l then strong text
+  else if string/has-prefix "@@" l then hunk text
+  else if string/has-prefix "+" l then added text
+  else if string/has-prefix "-" l then removed text
+  else if string/has-prefix "diff " l || string/has-prefix "index " l then dim text
+  else text
+
+preview-rows: Nat -> Nat -> State -> List String
+preview-rows w rows s = case preview s of
+  PreviewNone -> Nil
+  PreviewLoading -> note w "loading…"
+  PreviewError why -> note w why
+  PreviewDir l -> listing-rows w rows s.show-hidden None l
+  PreviewText ls ->
+    if in-files s then map (\l -> fit w (string/concat " " (clean l))) (take rows ls)
+    else map (diff-line w) (take rows ls)
+
+preview-title: State -> String
+preview-title s = case subject s of
+  OnNothing -> "preview"
+  OnFile p -> string/concat "preview: " (clean (basename (from-string p)))
+  OnDir p -> string/concat-all ["preview: ", clean (basename (from-string p)), "/"]
+  OnChange c -> string/concat-all ["diff: ", clean c.path, if c.staged then " (staged)" else ""]
+  OnText p -> string/concat "edit: " (clean p)
+
+join-three: List String -> List String -> List String -> List String
+join-three a b c = map (\t -> case t of (x, y, z) -> string/concat-all [x, y, z]) (zip3 a b c)
+
+-- | The three Miller columns: parent, current, preview.
+columns: Nat -> Nat -> State -> List String
+columns w h s =
+  let w1 = w / 5
+      w2 = (w * 2) / 5
+      w3 = saturating-sub w (w1 + w2)
+      rows = saturating-sub h 2
+      here = basename (from-string s.cwd)
+      left = pane "parent" w1 h
+        (if s.cwd == "/" then Nil
+         else listing-rows (saturating-sub w1 2) rows s.show-hidden (Some here) (parent s))
+      middle = pane (string/concat "files: " (fit-tail (saturating-sub w2 14) (clean s.cwd))) w2 h
+        (current-rows (saturating-sub w2 2) rows s)
+      right = pane (preview-title s) w3 h (preview-rows (saturating-sub w3 2) rows s)
+  in join-three left middle right
+
+-- ------------------------------------------------------------------
+-- The git view
+-- ------------------------------------------------------------------
+
+change-row: Nat -> Bool -> Change -> String
+change-row w is-chosen c =
+  let area = if c.staged then "staged  " else "unstaged"
+      text = fit w (string/concat-all [" ", area, " ", c.code, " ", clean c.path])
+  in if is-chosen then chosen text
+     else if c.staged then added text
+     else text
+
+change-rows-from: Nat -> Nat -> Nat -> List Change -> List String
+change-rows-from w i mark cs = case cs of
+  Nil -> Nil
+  Cons c rest -> Cons (change-row w (i == mark) c) (change-rows-from w (i + 1) mark rest)
+
+changes-body: Nat -> Nat -> State -> List String
+changes-body w rows s = case s.git-status of
+  None -> note w "loading…"
+  Some (Err why) -> note w why
+  Some (Ok _) -> case changes s of
+    Nil -> note w (if s.filter == "" then "no changes" else "nothing matches the filter")
+    cs ->
+      let off = scroll-offset rows (length-nat cs) (cursor s) in
+      take rows (drop off (change-rows-from w 0 (cursor s) cs))
+
+-- | The two columns of the git view: the changes and the diff of the
+-- selected one.
+git-columns: Nat -> Nat -> State -> List String
+git-columns w h s =
+  let w1 = (w * 2) / 5
+      w2 = saturating-sub w w1
+      rows = saturating-sub h 2
+      left = pane (string/concat "changes: " (fit-tail (saturating-sub w1 16) (clean s.cwd))) w1 h
+        (changes-body (saturating-sub w1 2) rows s)
+      right = pane (preview-title s) w2 h (preview-rows (saturating-sub w2 2) rows s)
+  in map (\t -> case t of (x, y) -> string/concat x y) (zip left right)
+
+-- ------------------------------------------------------------------
+-- The editor
+-- ------------------------------------------------------------------
+
+digits: Nat -> Nat
+digits n = string/length (string/from-nat n)
+
+pad-left: Nat -> String -> String
+pad-left w t = string/concat (string/repeat (saturating-sub w (string/length t)) " ") t
+
+selected-colour: String -> String
+selected-colour t = apply-inline (style/new |> bg (ansi 4) |> fg (ansi 15)) t
+
+within: Nat -> Nat -> Nat
+within w n = if n > w then w else n
+
+insert-sorted: Nat -> List Nat -> List Nat
+insert-sorted n ns = case ns of
+  Nil -> [n]
+  Cons m rest -> if n < m then Cons n ns else if n == m then ns else Cons m (insert-sorted n rest)
+
+-- | Paint a line of `w` cells: the cells from `a` up to `b` as selected,
+-- and cell `c` as the cursor. `cuts` holds the places where the style
+-- may change, in order.
+paint: String -> Nat -> Nat -> Nat -> List Nat -> String
+paint padded a b c cuts = case cuts of
+  Cons i (Cons j rest) ->
+    let piece = string/slice padded i j
+        styled = if i == c then chosen piece
+                 else if a <= i && i < b then selected-colour piece
+                 else piece
+    in string/concat styled (paint padded a b c (Cons j rest))
+  _ -> ""
+
+-- | One line of the file: its number, then the part of its text that
+-- fits, starting at column `off`. `mark` is the cursor's column on the
+-- cursor's line. `sel` is the part of the line that is selected.
+text-row: Nat -> Nat -> Nat -> Nat -> Option Nat -> Option (Nat, Nat) -> String -> String
+text-row gutter w off number mark sel line =
+  let num = string/concat (pad-left (saturating-sub gutter 1) (string/from-nat number)) " "
+      plain = clean line
+      n = string/length plain
+      part = string/slice plain (within n off) (within n (off + w))
+      padded = string/concat part (string/repeat (saturating-sub w (string/length part)) " ")
+      c = case mark of
+        Some x -> within w (saturating-sub x off)
+        None -> w
+      a = case sel of
+        Some (x, _) -> within w (saturating-sub x off)
+        None -> w
+      b = case sel of
+        Some (_, y) -> within w (saturating-sub y off)
+        None -> w
+      cuts = insert-sorted 0 (insert-sorted a (insert-sorted b (insert-sorted c (insert-sorted (within w (c + 1)) [w]))))
+      shown-num = case mark of
+        Some _ -> strong num
+        None -> dim num
+  in string/concat shown-num (paint padded a b c cuts)
+
+-- | The part of line `i` that is selected: from which column up to
+-- which. A line selected to its end includes the cell after its text.
+line-selection: Nat -> String -> Buffer -> Option (Nat, Nat)
+line-selection i line b = case selection b of
+  None -> None
+  Some ((sr, sc), (er, ec)) ->
+    if i < sr || i > er then None
+    else Some (if i == sr then sc else 0, if i == er then ec else string/length line + 1)
+
+text-rows-from: Nat -> Nat -> Nat -> Nat -> Buffer -> List String -> List String
+text-rows-from gutter w off i b ls = case ls of
+  Nil -> Nil
+  Cons l rest ->
+    let mark = if i == b.row then Some (at-col b) else None in
+    Cons (text-row gutter w off (i + 1) mark (line-selection i l b) l) (text-rows-from gutter w off (i + 1) b rest)
+
+-- | The editor: one pane with the lines of the open file.
+edit-pane: Nat -> Nat -> State -> List String
+edit-pane w h s = case buffer s of
+  None -> pane "edit" w h (note (saturating-sub w 2) "no file is open")
+  Some b ->
+    let inner = saturating-sub w 2
+        rows = saturating-sub h 2
+        gutter = digits (length-nat b.lines) + 2
+        text-w = saturating-sub inner gutter
+        c = at-col b
+        off = if c >= text-w then saturating-sub (c + 1) text-w else 0
+        path = case s.editing of
+          Some p -> p
+          None -> ""
+        mark = if b.dirty then " [modified]" else ""
+        heading = string/concat-all ["edit: ", fit-tail (saturating-sub inner 22) (clean path), mark]
+    in pane heading w h (text-rows-from gutter text-w off b.top b (take rows (drop b.top b.lines)))
+
+-- | The bar in the editor. A file is always being typed in, so its
+-- commands are chords.
+typing-bar: Nat -> State -> String
+typing-bar w s =
+  if not (s.message == "") then fit w (string/concat-all [strong " EDIT ", " ", warn s.message])
+  else if not (s.notice == "") then fit w (string/concat-all [strong " EDIT ", " ", added s.notice])
+  else
+    fit w (string/concat-all
+      [ strong " EDIT ", " ", key-colour "esc", " files  ", key-colour "^s", " save  "
+      , key-colour "^z", " undo  ", key-colour "^f", " find  ", key-colour "⇧←→", " select  "
+      , key-colour "^c", " copy  ", key-colour "^p", " all actions"
+      ])
+
+-- | The bar while text to find is typed.
+find-bar: Nat -> State -> String
+find-bar w s =
+  let note-text = if s.message == "" then "" else warn (string/concat-all ["  ", s.message]) in
+  fit w (string/concat-all
+    [ strong " FIND ", " ", clean s.find, "▏  ", key-colour "⏎", " next  ", key-colour "esc", " done"
+    , note-text
+    ])
+
+-- ------------------------------------------------------------------
+-- Hint bar and menus
+-- ------------------------------------------------------------------
+
+key-label: String -> String
+key-label k =
+  if k == "enter" then "⏎"
+  else if k == "down" then "↓"
+  else if k == "up" then "↑"
+  else if k == "left" then "←"
+  else if k == "right" then "→"
+  else if string/has-prefix "ctrl+" k then string/concat "^" (string/slice k 5 (string/length k))
+  else if string/has-prefix "alt+" k then string/concat "⌥" (string/slice k 4 (string/length k))
+  else k
+
+hint-item: State -> Action -> String
+hint-item s a =
+  let text = string/concat-all [key-colour (key-label (first-key a)), " ", hint a s] in
+  case available a s of
+    Ok _ -> text
+    Err _ -> dim (string/concat-all [key-label (first-key a), " ", hint a s])
+
+in-workspace: Action -> Bool
+in-workspace a = case layer a of
+  Workspace -> True
+  _ -> False
+
+-- | Whether an action is worth a place in the resting bar. The rest are
+-- still in the menus.
+in-bar: State -> Action -> Bool
+in-bar s a = case a of
+  NavTop -> False
+  NavBottom -> False
+  Reload -> False
+  Cancel -> False
+  ViewFiles -> not (in-files s)
+  ViewGit -> not (in-git s)
+  ViewEdit -> (case s.editing of
+    Some _ -> not (in-edit s)
+    None -> False)
+  NavIn -> not (in-git s)
+  _ -> in-view a s
+
+-- | Moving down and up share one place in the bar.
+move-item: State -> String
+move-item s =
+  let ks = string/concat-all [key-label (first-key (NavDown 1)), "/", key-label (first-key (NavUp 1))] in
+  case available (NavDown 1) s of
+    Ok _ -> string/concat-all [key-colour ks, " move"]
+    Err _ -> dim (string/concat ks " move")
+
+bar-item: State -> Action -> List String
+bar-item s a = case a of
+  NavDown _ -> [move-item s]
+  NavUp _ -> []
+  _ -> [hint-item s a]
+
+-- | The resting hint bar: the view's keys, then the keys that are the
+-- same everywhere. It is built from the action table. It takes one line
+-- when everything fits and two when it does not.
+hint-bar: Nat -> State -> List String
+hint-bar w s =
+  let shown-here = filter (in-bar s) all-actions
+      local = filter (\a -> not (in-workspace a)) shown-here
+      global = filter in-workspace shown-here
+      everywhere = string/join (map (hint-item s) global) "  "
+      right = string/concat (dim " │ ") everywhere
+      here = if in-files s then " FILES " else if in-git s then " GIT " else " EDIT "
+      typed = case s.field of
+        Some FilterField -> string/concat-all [key-colour "filter: ", clean s.filter, "▏", dim "⏎ keep  esc clear "]
+        _ -> if s.filter == "" then "" else string/concat-all [key-colour "filter: ", clean s.filter, dim " (esc clears) "]
+      lead = if not (s.message == "") then warn (string/concat-all [" ", s.message, " "])
+             else if not (s.notice == "") then string/concat (strong here) (added (string/concat-all [s.notice, " "]))
+             else string/concat (strong here) typed
+      items = string/join (concat-map (bar-item s) local) "  "
+      one = string/concat-all [lead, " ", items, right]
+  in if visible-width one <= w then [fit w one]
+     else
+       [ fit w (string/concat-all [lead, " ", items])
+       , fit w (string/concat (string/repeat (visible-width (strong here)) " ") (string/concat " " everywhere))
+       ]
+
+menu-row: Nat -> Bool -> (Action, Result String Unit) -> String
+menu-row w is-chosen item = case item of
+  (a, can) ->
+    let lead = if is-chosen then " ▸ " else "   "
+        key = pad-right 8 (key-label (first-key a))
+        what = pad-right 30 (title a)
+        tail = case can of
+          Ok _ -> name a
+          Err why -> string/concat "unavailable: " why
+        text = fit w (string/concat-all [lead, key, what, tail])
+    in case can of
+      Err _ -> if is-chosen then chosen text else dim text
+      Ok _ -> if is-chosen then chosen text else text
+
+menu-rows-from: Nat -> Nat -> Nat -> List (Action, Result String Unit) -> List String
+menu-rows-from w i cursor items = case items of
+  Nil -> Nil
+  Cons it rest -> Cons (menu-row w (i == cursor) it) (menu-rows-from w (i + 1) cursor rest)
+
+subject-label: State -> String
+subject-label s = case subject s of
+  OnNothing -> "nothing selected"
+  OnFile p -> clean (basename (from-string p))
+  OnDir p -> string/concat (clean (basename (from-string p))) "/"
+  OnChange c -> clean c.path
+  OnText p -> clean (basename (from-string p))
+
+-- | The bar while a commit message is typed.
+commit-lines: Nat -> State -> List String
+commit-lines w s =
+  let staged = length-nat (filter (\c -> c.staged) (case s.git-status of
+        Some (Ok cs) -> cs
+        _ -> Nil))
+      note-text = if s.message == "" then "" else warn (string/concat-all ["  ", s.message])
+  in [ fit w (string/concat-all [strong " COMMIT ", " ", key-colour "message: ", clean s.draft, "▏"])
+     , fit w (string/concat-all
+         [ " ", string/from-nat staged, " staged  ", key-colour "⏎", " commit  ", key-colour "esc"
+         , " close, keeping the message", note-text
+         ])
+     ]
+
+-- | The expanded bar: an open menu with its filter and its rows.
+menu-lines: Nat -> Nat -> Menu -> State -> List String
+menu-lines w max-rows m s =
+  let items = menu-items m s
+      total = length-nat items
+      rows = if total > max-rows then max-rows else total
+      off = scroll-offset rows total m.cursor
+      heading = case m.kind of
+        ContextMenu -> string/concat "MENU › " (subject-label s)
+        AllMenu -> "ALL ACTIONS"
+      filter-text = if m.filter == "" then dim "type to filter" else string/concat "filter: " m.filter
+      top = fit w (string/concat-all [strong (string/concat-all [" ", heading, " "]), "  ", filter-text])
+      body = case items of
+        Nil -> [fit w (dim "   no action matches")]
+        _ -> take rows (drop off (menu-rows-from w 0 m.cursor items))
+      note-text = if s.message == "" then "" else warn (string/concat-all ["  ", s.message])
+      foot = fit w (string/concat-all
+        [ " ", key-colour "↑↓", " move  ", key-colour "⏎", " run  ", key-colour "esc", " close"
+        , note-text
+        ])
+  in append (Cons top body) [foot]
+
+-- ------------------------------------------------------------------
+-- The whole screen
+-- ------------------------------------------------------------------
+
+render-lines: State -> List String
+render-lines s =
+  let w = s.width
+      h = s.height
+      bar = case s.menu of
+        None -> (case s.field of
+          Some CommitField -> commit-lines w s
+          Some TextField -> [typing-bar w s]
+          Some FindField -> [find-bar w s]
+          _ -> hint-bar w s)
+        Some m -> menu-lines w (saturating-sub (h / 2) 2) m s
+      bar-h = length-nat bar
+      top-h = saturating-sub h bar-h
+  in if w < 20 || h < 6 then fit-lines h w [fit w "window too small"]
+     else append
+       (if in-files s then columns w top-h s
+        else if in-git s then git-columns w top-h s
+        else edit-pane w top-h s) bar
+
+render: State -> String
+render s = string/join (render-lines s) "\n"

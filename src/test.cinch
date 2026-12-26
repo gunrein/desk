@@ -1,0 +1,694 @@
+-- | Tests for the pure core and the view. They need no terminal.
+--
+-- Run with `./build.sh test`. The exit status is the number of failures.
+
+import algebra/arithmetic
+import data/bool
+import data/list hiding (count)
+import data/nat
+import data/option hiding (map)
+import data/result hiding (from, map)
+import data/string as string
+import relation/eq
+import relation/ord
+import terminal-ui/ansi (visible-width)
+import desk/core (
+  Act, Action, AppQuit, Buffer, Cancel, CommitChanges, DirRead, EditDiscard, EditSave, SetClipboard, selected-text, FileConflict, FileWritten,
+  Pasted, ViewEdit, WriteFile, at-col, buffer, unsaved, Effect, Entry, FileRead, FilesToggleHidden, GitDiff,
+  GitCommit, GitDiffRead, GitDone, GitStage, GitStatus, GitStatusRead, GitUnstage, Loaded, MenuAll,
+  MenuContext, Msg, NavBottom, NavDown, NavIn, NavOut, NavTop, NavUp, Pressed, PreviewText,
+  ReadDir, ReadFile, Reload, Resized, StageChange, State, TypeText, typed, UnstageChange, ViewFiles,
+  ViewGit, watching, all-actions, available, changes, count, cursor, entries, first-key, initial, keys,
+  menu-items, name, parse-status, preview, selected, selected-change, step, title
+)
+import desk/remote (respond)
+import desk/view (render-lines)
+
+-- ------------------------------------------------------------------
+-- Helpers
+-- ------------------------------------------------------------------
+
+file: String -> Entry
+file n = Entry { name = n, is-dir = False, size = 10 }
+
+dir: String -> Entry
+dir n = Entry { name = n, is-dir = True, size = 0 }
+
+-- | Apply messages in order, collecting every requested effect.
+run: List Msg -> State -> (State, List Effect)
+run msgs s = case msgs of
+  Nil -> (s, [])
+  Cons m rest -> case step m s of
+    (s2, fx) -> case run rest s2 of
+      (s3, fx2) -> (s3, append fx fx2)
+
+state-after: List Msg -> State -> State
+state-after msgs s = case run msgs s of
+  (s2, _) -> s2
+
+effects-after: List Msg -> State -> List Effect
+effects-after msgs s = case run msgs s of
+  (_, fx) -> fx
+
+-- | /home/proj holds: src/ docs/ .git/ b.txt a.txt .env
+home: State
+home = state-after
+  [ Resized 80 24
+  , DirRead "/home/proj" (Ok [file "b.txt", dir "src", file "a.txt", dir ".git", dir "docs", file ".env"])
+  , DirRead "/home" (Ok [dir "proj", dir "other"])
+  ]
+  (initial "/home/proj")
+
+selected-name: State -> String
+selected-name s = case selected s of
+  Some e -> e.name
+  None -> ""
+
+reads-dir: String -> List Effect -> Bool
+reads-dir p fx = any (\e -> case e of
+  ReadDir q -> q == p
+  _ -> False) fx
+
+reads-file: String -> List Effect -> Bool
+reads-file p fx = any (\e -> case e of
+  ReadFile q -> q == p
+  _ -> False) fx
+
+-- | The git view of /home/proj with three changes: one staged, one
+-- changed in the working tree, one untracked.
+status-text: String
+status-text = "M  a.txt\n M src/main.c\n?? \"new file.txt\"\n"
+
+git-home: State
+git-home = state-after [Act ViewGit, GitStatusRead (Ok status-text)] home
+
+change-path: State -> String
+change-path s = case selected-change s of
+  Some c -> c.path
+  None -> ""
+
+asks: (Effect -> Bool) -> List Effect -> Bool
+asks p fx = any p fx
+
+is-status: Effect -> Bool
+is-status e = case e of
+  GitStatus _ -> True
+  _ -> False
+
+-- | Press each key in turn.
+press: List String -> List Msg
+press ks = map (\k -> Pressed k) ks
+
+-- | Whether every character key types.
+all-type: State -> Bool
+all-type s = all (\k -> case typed k of
+  Some t -> (case step (Pressed k) s of
+    (s2, _) -> s2.filter == string/concat s.filter t || s2.draft == string/concat s.draft t)
+  None -> True) (Cons "x" all-keys)
+
+-- | The editor showing /home/proj/a.txt with the contents given.
+opened: String -> State
+opened text = state-after [Act (NavDown 2), FileRead "/home/proj/a.txt" (Ok text), Act NavIn] home
+
+-- | The editor showing /home/proj/a.txt, which holds "one", "two".
+typing-in: State
+typing-in = opened "one\ntwo\n"
+
+selection-of: State -> String
+selection-of s = case buffer s of
+  Some b -> selected-text b
+  None -> ""
+
+copies: String -> List Effect -> Bool
+copies text fx = any (\e -> case e of
+  SetClipboard t -> t == text
+  _ -> False) fx
+
+-- | The editor showing a file of three lines with "two" in two places.
+finding: State
+finding = opened "one two\nthree\ntwo four\n"
+
+text-of: State -> List String
+text-of s = case buffer s of
+  Some b -> b.lines
+  None -> []
+
+place: State -> (Nat, Nat)
+place s = case buffer s of
+  Some b -> (b.row, at-col b)
+  None -> (0, 0)
+
+modified: State -> Bool
+modified s = case buffer s of
+  Some b -> b.dirty
+  None -> False
+
+writes: String -> String -> List Effect -> Bool
+writes path text fx = any (\e -> case e of
+  WriteFile p t _ -> p == path && t == text
+  _ -> False) fx
+
+-- | Whether a write is requested that expects the file to hold `base`.
+-- `None` is a write that overwrites whatever is there.
+write-expects: Option String -> List Effect -> Bool
+write-expects base fx = any (\e -> case e of
+  WriteFile _ _ expected -> (case (expected, base) of
+    (Some a, Some b) -> a == b
+    (None, None) -> True
+    _ -> False)
+  _ -> False) fx
+
+conflict-at: String
+conflict-at = "/home/proj/a.txt"
+
+-- | Whether the cursor's line is among the lines shown.
+cursor-shown: State -> Bool
+cursor-shown s = case buffer s of
+  None -> True
+  Some b -> b.row >= b.top && b.row < length-nat b.lines
+
+long-text: String
+long-text = string/join (replicate 60 "line") "\n"
+
+-- | Whether every character key goes into the text of the open file.
+all-type-text: State -> Bool
+all-type-text s = all (\k -> case typed k of
+  Some t -> (case step (Pressed k) s of
+    (s2, _) -> text-of s2 == Cons (string/concat t "one") ["two"])
+  None -> True) (Cons "x" all-keys)
+
+commits: String -> List Effect -> Bool
+commits text fx = any (\e -> case e of
+  CommitChanges _ m -> m == text
+  _ -> False) fx
+
+count-where: forall a. (a -> Bool) -> List a -> Nat
+count-where p xs = length-nat (filter p xs)
+
+-- ------------------------------------------------------------------
+-- The action table
+-- ------------------------------------------------------------------
+
+names-unique: Bool
+names-unique = all (\a -> count-where (\b -> name b == name a) all-actions == 1) all-actions
+
+all-keys: List String
+all-keys = concat-map keys all-actions
+
+keys-unique: Bool
+keys-unique = all (\k -> count-where (\j -> j == k) all-keys == 1) all-keys
+
+every-action-has-key-and-title: Bool
+every-action-has-key-and-title =
+  all (\a -> not (first-key a == "") && not (title a == "")) all-actions
+
+-- ------------------------------------------------------------------
+-- Invariants over a run
+-- ------------------------------------------------------------------
+
+cursor-in-bounds: State -> Bool
+cursor-in-bounds s = if count s == 0 then cursor s == 0 else cursor s < count s
+
+-- | Whether a property holds in the start state and after every message.
+holds-throughout: (State -> Bool) -> List Msg -> State -> Bool
+holds-throughout p msgs s = case msgs of
+  Nil -> p s
+  Cons m rest -> p s && (case step m s of
+    (s2, _) -> holds-throughout p rest s2)
+
+-- | Every line is exactly as wide as the window, and there is one per row.
+tiles: State -> Bool
+tiles s =
+  let ls = render-lines s in
+  length-nat ls == s.height && all (\l -> visible-width l == s.width) ls
+
+script: List Msg
+script =
+  [ Act (NavDown 1), Act (NavDown 5), Act (NavUp 2), Act NavBottom, Act (NavDown 1), Act NavTop
+  , Act (NavUp 3), Act FilesToggleHidden, Act NavBottom, Act FilesToggleHidden, Pressed "space"
+  , Pressed "o", Pressed "down", Pressed "down", Pressed "backspace", Pressed "esc"
+  , Pressed "?", Pressed "q", Pressed "u", Pressed "enter", Resized 40 10, Resized 120 50
+  , Resized 19 5, Resized 80 24, Pressed "/", Pressed "t", Pressed "x", Pressed "down", Pressed "z"
+  , Pressed "backspace", Pressed "enter", Pressed "j", Pressed "esc", Pressed "2", Pressed "j"
+  , GitStatusRead (Ok status-text), Act (NavDown 2), Pressed "c", Pressed "f", Pressed "i", Pressed "x"
+  , Resized 30 8, Pressed "esc", Pressed "c", Pressed "enter", Resized 80 24
+  , Pressed "s", Act GitStage, GitDone (Ok ""), GitStatusRead (Ok "M  a.txt\n"), Act (NavDown 3)
+  , Resized 30 8, Resized 80 24, GitStatusRead (Err "git failed with status 128"), Act ViewFiles
+  , Act NavOut, Act NavIn, Act NavOut, Act NavOut, Act NavOut
+  , DirRead "/home/proj" (Err "permission denied"), Act (NavDown 1), Pressed "f1"
+  , DirRead "/home/proj" (Ok [file "a.txt"]), FileRead "/home/proj/a.txt" (Ok long-text), Pressed "l"
+  , Pressed "j", Pressed "G", Pressed "enter", Pressed "x", Pressed "enter", Pressed "backspace"
+  , Pressed "backspace", Pressed "backspace", Pressed "left", Pressed "up", Pressed "end", Pressed "delete"
+  , Resized 20 7, Pressed "y", Resized 80 24, Pasted "a\nb", Pressed "esc", Pressed "g", Pressed "q"
+  , Pressed "ctrl+z", Pressed "ctrl+z", Pressed "ctrl+y", Pressed "ctrl+z", Pressed "ctrl+z", Pressed "ctrl+z"
+  , Pressed "ctrl+z", Pressed "ctrl+z", Pressed "ctrl+z", Pressed "ctrl+y", Pressed "enter", Pressed "x"
+  , Pressed "shift+up", Pressed "shift+left", Pressed "ctrl+c", Pressed "ctrl+x", Pressed "ctrl+v"
+  , Pressed "ctrl+a", Pressed "x", Pressed "ctrl+z", Pressed "ctrl+f", Pressed "l", Pressed "enter"
+  , Pressed "z", Pressed "backspace", Pressed "esc", Pressed "ctrl+g", Pressed "pgdown", Pressed "pgup"
+  , Pressed "ctrl+s", FileConflict "/home/proj/a.txt", Pressed "ctrl+s"
+  , FileWritten "/home/proj/a.txt" (Ok ()), Pressed "h", Pressed "3", Pressed "D"
+  ]
+
+reply: String -> State -> String
+reply line s = case respond line s of
+  (_, _, text) -> text
+
+after-request: String -> State -> State
+after-request line s = case respond line s of
+  (s2, _, _) -> s2
+
+-- ------------------------------------------------------------------
+-- Cases
+-- ------------------------------------------------------------------
+
+cases: List (String, Bool)
+cases =
+  [ ("action names are unique", names-unique)
+  , ("no key is bound to two actions", keys-unique)
+  , ("every action has a key and a title", every-action-has-key-and-title)
+  , ("a new state asks for nothing by itself", count (initial "/x") == 0)
+  , ("directories sort first, then names; hidden entries are left out",
+      map (\e -> e.name) (entries home) == ["docs", "src", "a.txt", "b.txt"])
+  , ("loading the directory selects the first entry", selected-name home == "docs")
+  , ("loading the directory requests a preview of the selection",
+      reads-dir "/home/proj/docs" (effects-after
+        [DirRead "/home/proj" (Ok [dir "docs"])] (initial "/home/proj")))
+  , ("moving down selects the next entry", selected-name (state-after [Act (NavDown 1)] home) == "src")
+  , ("moving onto a file requests its contents",
+      reads-file "/home/proj/a.txt" (effects-after [Act (NavDown 2)] home))
+  , ("moving past the end stops at the last entry",
+      selected-name (state-after [Act (NavDown 99)] home) == "b.txt")
+  , ("a file's contents become the preview",
+      (case preview (state-after [Act (NavDown 2), FileRead "/home/proj/a.txt" (Ok "one\ntwo\n")] home) of
+        PreviewText ls -> ls == ["one", "two"]
+        _ -> False))
+  , ("contents that arrive for another file are dropped",
+      (case preview (state-after [Act (NavDown 2), FileRead "/home/proj/b.txt" (Ok "late")] home) of
+        PreviewText _ -> False
+        _ -> True))
+  , ("opening a directory makes it the current one",
+      (state-after [Act NavIn] home).cwd == "/home/proj/docs")
+  , ("opening a directory requests its listing",
+      reads-dir "/home/proj/docs" (effects-after [Act NavIn] home))
+  , ("opening a file is refused with a reason",
+      (state-after [Act (NavDown 2), Act NavIn] home).message == "the file is still loading")
+  , ("a refused action requests nothing",
+      length-nat (effects-after [Act NavIn] (state-after [Act (NavDown 2)] home)) == 0)
+  , ("going to the parent selects the directory we came from",
+      selected-name (state-after [Act NavOut] home) == "proj")
+  , ("going to the parent of the root is refused",
+      (state-after [Act NavOut] (initial "/")).message == "already at the root")
+  , ("showing hidden files keeps the selection",
+      selected-name (state-after [Act (NavDown 1), Act FilesToggleHidden] home) == "src")
+  , ("showing hidden files shows them", count (state-after [Act FilesToggleHidden] home) == 6)
+  , ("a key runs its action", selected-name (state-after (press ["j"]) home) == "src")
+  , ("the arrow does the same", selected-name (state-after (press ["down"]) home) == "src")
+  , ("an unbound key says so", (state-after (press ["x"]) home).message == "x is not bound")
+  , ("in a list a character acts and does not filter", (state-after (press ["j", "k", "."]) home).filter == "")
+  , ("/ starts the filter, and then characters type",
+      map (\e -> e.name) (entries (state-after (press ["/", "t", "x"]) home)) == ["a.txt", "b.txt"])
+  , ("every character key types in the filter", all-type (state-after (press ["/"]) home))
+  , ("a command letter typed in the filter only filters",
+      (let s = state-after (press ["/", "q", "j"]) home in not s.quit && s.filter == "qj"))
+  , ("a shifted letter types its capital", (state-after (press ["/", "shift+a"]) home).filter == "A")
+  , ("the selection is kept while it still passes the filter",
+      selected-name (state-after (append [Act (NavDown 3)] (press ["/", "t"])) home) == "b.txt")
+  , ("backspace erases from the filter",
+      (state-after (press ["/", "t", "x", "backspace"]) home).filter == "t")
+  , ("enter keeps the filter and gives the letters back to the list",
+      (let s = state-after (press ["/", "t", "x", "enter", "j"]) home in
+       s.filter == "tx" && selected-name s == "b.txt"))
+  , ("esc in the filter clears it and leaves it",
+      (let s = state-after (press ["/", "t", "x", "esc", "j"]) home in count s == 4 && selected-name s == "b.txt"))
+  , ("esc clears a filter that was kept", count (state-after (press ["/", "t", "enter", "esc"]) home) == 4)
+  , ("the arrows still move while filtering",
+      selected-name (state-after (press ["/", "t", "down"]) home) == "b.txt")
+  , ("moving in a list with nothing left is refused with the reason",
+      (state-after (press ["/", "z", "z", "down"]) home).message == "nothing matches the filter")
+  , ("opening a directory clears the filter and leaves the field",
+      (let s = state-after (press ["/", "d", "enter", "l"]) home in
+       s.filter == "" && s.cwd == "/home/proj/docs" && selected-name (state-after (press ["j"]) s) == ""))
+  , ("space opens the menu for the selection",
+      (case (state-after [Pressed "space"] home).menu of
+        Some m -> length-nat (menu-items m home) > 0
+        None -> False))
+  , ("typing in a menu filters it",
+      (let s = state-after [Pressed "space", Pressed "h", Pressed "i", Pressed "d"] home in
+       case s.menu of
+         Some m -> map (\it -> case it of (a, _) -> name a) (menu-items m s) == ["files.toggle-hidden"]
+         None -> False))
+  , ("enter in a menu runs the chosen action and closes the menu",
+      (let s = state-after [Pressed "space", Pressed "h", Pressed "i", Pressed "d", Pressed "enter"] home in
+       s.show-hidden && (case s.menu of
+         None -> True
+         Some _ -> False)))
+  , ("a menu does not run an unavailable action",
+      (let s = state-after [Act (NavDown 2), Pressed "space", Pressed "O", Pressed "p", Pressed "e", Pressed "n", Pressed "enter"] home in
+       s.cwd == "/home/proj" && s.message == "the file is still loading"))
+  , ("every row of a menu is marked available exactly when the action can run",
+      (let s = state-after [Act (NavDown 2), Act MenuAll] home in
+       case s.menu of
+         Some m -> all (\it -> case it of
+           (a, can) -> (case can of
+             Ok _ -> (case available a s of
+               Ok _ -> True
+               Err _ -> False)
+             Err _ -> (case available a s of
+               Ok _ -> False
+               Err _ -> True))) (menu-items m s)
+         None -> False))
+  , ("a read is requested once, however often the selection returns to it",
+      count-where (\e -> case e of
+        ReadDir q -> q == "/home/proj/src"
+        _ -> False) (effects-after [Act (NavDown 1), Act (NavUp 1), Act (NavDown 1)] home) == 1)
+  , ("reloading requests the current directory again",
+      reads-dir "/home/proj" (effects-after [Act Reload] home))
+  , ("a cached listing stays on screen while its directory is read again",
+      count (state-after [Act NavOut, Act NavIn] home) == 4)
+  , ("a result for a path that is not shown changes nothing on screen",
+      selected-name (state-after [DirRead "/elsewhere" (Ok [dir "zzz"])] home) == "docs")
+  , ("an outside caller can perform an action",
+      selected-name (after-request "do nav.down" home) == "src" && reply "do nav.down" home == "{\"ok\":true}")
+  , ("an outside caller can pass a count",
+      selected-name (after-request "do nav.down count=3" home) == "b.txt")
+  , ("an unknown action is refused",
+      reply "do nav.sideways" home == "{\"ok\":false,\"error\":\"no action is named nav.sideways\"}")
+  , ("an outside caller may not quit",
+      not (after-request "do app.quit" home).quit)
+  , ("a refused action reports its reason to the caller",
+      reply "do nav.in" (state-after [Act (NavDown 2)] home)
+        == "{\"ok\":false,\"error\":\"the file is still loading\"}")
+  , ("inspect reports the selection",
+      string/has-substring "\"selected\":\"/home/proj/docs\"" (reply "inspect" home))
+  , ("actions lists every action",
+      string/has-substring "\"name\":\"files.toggle-hidden\"" (reply "actions" home))
+  , ("typing in a menu does not filter the list behind it",
+      (state-after [Pressed "space", Pressed "h"] home).filter == "")
+  , ("a status line with both letters gives a staged and an unstaged row",
+      map (\c -> (c.path, c.staged, c.code)) (parse-status "MM a.txt\n")
+        == [("a.txt", True, "M"), ("a.txt", False, "M")])
+  , ("staged changes come first; untracked files are unstaged; quotes are removed",
+      map (\c -> (c.path, c.staged, c.code)) (parse-status status-text)
+        == [("a.txt", True, "M"), ("src/main.c", False, "M"), ("new file.txt", False, "?")])
+  , ("a rename is listed under its new name",
+      map (\c -> c.path) (parse-status "R  old.txt -> new.txt\n") == ["new.txt"])
+  , ("showing the git view requests the status",
+      asks is-status (effects-after [Act ViewGit] home))
+  , ("the status selects the first change", change-path git-home == "a.txt")
+  , ("selecting a change requests its diff from the right area",
+      asks (\e -> case e of
+        GitDiff _ p staged -> p == "src/main.c" && not staged
+        _ -> False) (effects-after [Act (NavDown 1)] git-home))
+  , ("an untracked file requests no diff",
+      not (asks (\e -> case e of
+        GitDiff _ _ _ -> True
+        _ -> False) (effects-after [Act (NavDown 2)] (state-after [Act (NavDown 1)] git-home))))
+  , ("a diff becomes the preview of its change",
+      (case preview (state-after [Act (NavDown 1), GitDiffRead "U:src/main.c" (Ok "@@ -1 +1 @@\n-a\n+b\n")] git-home) of
+        PreviewText ls -> ls == ["@@ -1 +1 @@", "-a", "+b"]
+        _ -> False))
+  , ("staging asks git to stage the selected path",
+      asks (\e -> case e of
+        StageChange d p -> d == "/home/proj" && p == "src/main.c"
+        _ -> False) (effects-after [Act (NavDown 1), Act GitStage] git-home))
+  , ("staging a staged change is refused with a reason",
+      (state-after [Act GitStage] git-home).message == "already staged")
+  , ("unstaging asks git to unstage the selected path",
+      asks (\e -> case e of
+        UnstageChange _ p -> p == "a.txt"
+        _ -> False) (effects-after [Act GitUnstage] git-home))
+  , ("a refused git action requests nothing",
+      length-nat (effects-after [Act GitStage] git-home) == 0)
+  , ("when git has finished, the status is read again",
+      asks is-status (effects-after [GitDone (Ok "")] (state-after [Act (NavDown 1), Act GitStage] git-home)))
+  , ("the old rows stay on screen until the new status arrives",
+      count (state-after [Act (NavDown 1), Act GitStage, GitDone (Ok "")] git-home) == 3)
+  , ("a failure from git is shown",
+      (state-after [GitDone (Err "git failed with status 128")] git-home).message == "git failed with status 128")
+  , ("staging is unavailable in the file browser, with the reason",
+      (state-after [Act GitStage] home).message == "only in the git view")
+  , ("the menu for a change offers staging and not hidden files",
+      (let s = state-after [Act (NavDown 1), Act MenuContext] git-home in
+       case s.menu of
+         Some m ->
+           (let names = map (\it -> case it of (a, _) -> name a) (menu-items m s) in
+            any (\n -> n == "git.stage") names && not (any (\n -> n == "files.toggle-hidden") names))
+         None -> False))
+  , ("typing filters the changes",
+      map (\c -> c.path) (changes (state-after (press ["/", "m", "a", "i"]) git-home)) == ["src/main.c"])
+  , ("c opens the commit message, and then characters type",
+      (state-after (press ["c", "f", "i", "x", "space", "s", "shift+c"]) git-home).draft == "fix sC")
+  , ("every character key types in the commit message", all-type (state-after (press ["c"]) git-home))
+  , ("enter commits the staged changes with the message",
+      commits "fix it" (effects-after (press ["c", "f", "i", "x", "space", "i", "t", "enter"]) git-home))
+  , ("committing closes the field and empties the message",
+      (let s = state-after (press ["c", "f", "enter", "j"]) git-home in s.draft == "" && change-path s == "src/main.c"))
+  , ("an empty message is refused and commits nothing",
+      (let s = state-after (press ["c", "space", "enter"]) git-home in
+       s.message == "the commit message is empty")
+      && length-nat (effects-after (press ["c", "space", "enter"]) git-home) == 0)
+  , ("esc leaves the commit message and keeps the draft",
+      (let s = state-after (press ["c", "w", "i", "p", "esc", "j", "c"]) git-home in s.draft == "wip"))
+  , ("committing with nothing staged is refused with the reason",
+      (state-after (press ["c"]) (state-after [GitStatusRead (Ok " M a.txt\n")] git-home)).message == "nothing is staged")
+  , ("committing is unavailable in the file browser",
+      (state-after (press ["c"]) home).message == "only in the git view")
+  , ("after a commit the status is read again",
+      asks is-status (effects-after [GitDone (Ok "")] (state-after (press ["c", "f", "enter"]) git-home)))
+  , ("an outside caller may not commit",
+      reply "do git.commit" git-home
+        == "{\"ok\":false,\"error\":\"an outside caller may not change the repository\"}")
+  , ("the screen tiles the window while a commit message is typed",
+      tiles (state-after (press ["c", "f", "i", "x"]) git-home))
+  , ("returning to the files keeps the place",
+      selected-name (state-after [Act (NavDown 1), Act ViewGit, Act ViewFiles] home) == "src")
+  , ("an outside caller may not stage",
+      reply "do git.stage" (state-after [Act (NavDown 1)] git-home)
+        == "{\"ok\":false,\"error\":\"an outside caller may not change the repository\"}")
+  , ("an outside caller can show the git view",
+      string/has-substring "\"view\":\"git\"" (reply "inspect" (after-request "do view.git" home)))
+  , ("inspect reports the selected change",
+      string/has-substring "\"selected\":\"a.txt\",\"staged\":true" (reply "inspect" git-home))
+  , ("opening a file starts typing in it",
+      text-of (state-after (press ["j"]) typing-in) == ["jone", "two"])
+  , ("Command stands in for Control",
+      writes "/home/proj/a.txt" "xone\ntwo\n" (effects-after (press ["x", "super+s"]) typing-in)
+      && text-of (state-after (press ["a", "super+z"]) typing-in) == ["one", "two"]
+      && text-of (state-after (press ["a", "super+z", "super+shift+z"]) typing-in) == ["aone", "two"])
+  , ("a save is confirmed, and the next action clears the confirmation",
+      (let s = state-after (append (press ["x", "ctrl+s"]) [FileWritten "/home/proj/a.txt" (Ok ())]) typing-in in
+       s.notice == "saved a.txt" && (state-after (press ["y"]) s).notice == ""))
+  , ("a commit is confirmed",
+      (state-after (append (press ["c", "f", "enter"]) [GitDone (Ok "committed")]) git-home).notice == "committed")
+  , ("a confirmation is not a failure to an outside caller",
+      reply "do nav.down" (state-after [GitDone (Ok "committed")] git-home) == "{\"ok\":true}")
+  , ("the hint bar takes two lines when one is too narrow, and still tiles",
+      tiles (state-after [Resized 60 20] home) && tiles (state-after [Resized 60 20] git-home)
+      && tiles (state-after [Resized 200 20] home))
+  , ("opening a file shows it in the editor",
+      text-of typing-in == ["one", "two"] && string/has-substring "\"view\":\"edit\"," (reply "inspect" typing-in))
+  , ("every character key types in the text", all-type-text typing-in)
+  , ("enter splits the line", text-of (state-after (press ["right", "enter"]) typing-in) == ["o", "ne", "two"]
+      && place (state-after (press ["right", "enter"]) typing-in) == (1, 0))
+  , ("backspace at the start of a line joins it to the one before",
+      (let s = state-after (press ["down", "backspace"]) typing-in in text-of s == ["onetwo"] && place s == (0, 3)))
+  , ("backspace at the start of the file changes nothing",
+      (let s = state-after (press ["backspace"]) typing-in in text-of s == ["one", "two"] && not (modified s)))
+  , ("delete at the end of a line joins the next line to it",
+      text-of (state-after (press ["end", "delete"]) typing-in) == ["onetwo"])
+  , ("right at the end of a line goes to the start of the next",
+      place (state-after (press ["end", "right"]) typing-in) == (1, 0))
+  , ("left at the start of a line goes to the end of the one before",
+      place (state-after (press ["down", "left"]) typing-in) == (0, 3))
+  , ("typing then erasing gives back the same text",
+      text-of (state-after (press ["x", "enter", "y", "backspace", "backspace", "backspace"]) typing-in) == ["one", "two"])
+  , ("a paste goes into the text, with its lines",
+      text-of (state-after [Pasted "a\nb"] typing-in) == ["a", "bone", "two"])
+  , ("a paste with nowhere to go is refused", (state-after [Pasted "x"] home).message == "there is nowhere to paste")
+  , ("esc goes back to the files, where letters act, and keeps the text",
+      (let s = state-after (press ["x", "esc", "k"]) typing-in in
+       selected-name s == "src" && text-of (state-after (press ["3"]) s) == ["xone", "two"]))
+  , ("there is no state in the editor where a letter acts",
+      (let s = state-after (press ["j", "q", "s", "1", "/"]) typing-in in
+       text-of s == ["jqs1/one", "two"] && not s.quit))
+  , ("typing marks the file as modified", modified (state-after (press ["x"]) typing-in))
+  , ("saving writes the text with the line endings the file had",
+      writes "/home/proj/a.txt" "xone\ntwo\n" (effects-after (press ["x", "ctrl+s"]) typing-in))
+  , ("a file with carriage returns and no final newline keeps both",
+      writes "/home/proj/a.txt" "xone\u{d}\ntwo" (effects-after (press ["x", "ctrl+s"]) (opened "one\u{d}\ntwo")))
+  , ("when the file is written it is no longer modified, and the browser shows the new text",
+      (let s = state-after (append (press ["x", "ctrl+s"]) [FileWritten "/home/proj/a.txt" (Ok ()), Pressed "esc"]) typing-in in
+       not (modified s) && (case preview s of
+         PreviewText ls -> ls == ["xone", "two"]
+         _ -> False)))
+  , ("a failed write is reported and the file stays modified",
+      (let s = state-after (append (press ["x", "ctrl+s"]) [FileWritten "/home/proj/a.txt" (Err "permission denied")]) typing-in in
+       modified s && s.message == "not saved: permission denied"))
+  , ("saving with no changes is refused with the reason",
+      (state-after (press ["ctrl+s"]) typing-in).message == "there are no changes to save")
+  , ("quitting with unsaved changes is refused with the reason",
+      (let s = state-after (press ["x", "esc", "q"]) typing-in in
+       not s.quit && s.message == "unsaved changes in a.txt: save or discard them first"))
+  , ("quitting from a menu with unsaved changes is refused too",
+      not (state-after (press ["x", "ctrl+p", "q", "u", "i", "t", "enter"]) typing-in).quit)
+  , ("ctrl+q while typing with unsaved changes is refused too",
+      not (state-after (press ["x", "ctrl+q"]) typing-in).quit)
+  , ("leaving the editor keeps the unsaved text, and 3 returns to it",
+      (let s = state-after (press ["x", "esc", "j", "3", "y"]) typing-in in text-of s == ["xyone", "two"] && modified s))
+  , ("discarding closes the file and drops the changes",
+      (let s = state-after (press ["x", "ctrl+shift+w"]) typing-in in
+       length-nat (unsaved s) == 0 && selected-name s == "a.txt" && (state-after (press ["q"]) s).quit))
+  , ("an outside caller may not save",
+      reply "do edit.save" (state-after (press ["x"]) typing-in)
+        == "{\"ok\":false,\"error\":\"an outside caller may not change files\"}")
+  , ("a file that is not text cannot be opened, with the reason",
+      (state-after [Act (NavDown 2), FileRead "/home/proj/a.txt" (Err "not text"), Act NavIn] home).message
+        == "this file cannot be edited: not text")
+  , ("the editor scrolls to keep the cursor in view",
+      (case buffer (state-after [Act (NavDown 40)] (opened long-text)) of
+        Some b -> b.row == 40 && b.top > 0 && b.row < b.top + 21
+        None -> False))
+  , ("the editor tiles the window, also on a line wider than it",
+      tiles typing-in && tiles (state-after [Pasted (string/repeat 200 "wide ")] typing-in))
+  , ("undo takes back a run of typing as one step",
+      text-of (state-after (press ["a", "b", "c", "ctrl+z"]) typing-in) == ["one", "two"])
+  , ("undo puts the cursor back", place (state-after (press ["end", "a", "b", "ctrl+z"]) typing-in) == (0, 3))
+  , ("moving the cursor starts a new undo step",
+      text-of (state-after (press ["a", "right", "b", "ctrl+z"]) typing-in) == ["aone", "two"])
+  , ("a new line is an undo step of its own",
+      text-of (state-after (press ["a", "enter", "b", "ctrl+z", "ctrl+z"]) typing-in) == ["aone", "two"])
+  , ("a run of erasing is one step",
+      text-of (state-after (press ["end", "backspace", "backspace", "ctrl+z"]) typing-in) == ["one", "two"])
+  , ("a paste is one step", text-of (state-after [Pasted "a\nb\nc", Pressed "ctrl+z"] typing-in) == ["one", "two"])
+  , ("redo brings back what undo took",
+      text-of (state-after (press ["a", "b", "ctrl+z", "ctrl+y"]) typing-in) == ["abone", "two"])
+  , ("typing after an undo leaves nothing to redo",
+      (state-after (press ["a", "ctrl+z", "b", "ctrl+y"]) typing-in).message == "there is nothing to redo")
+  , ("undoing every change leaves the file unmodified",
+      not (modified (state-after (press ["a", "enter", "b", "ctrl+z", "ctrl+z", "ctrl+z"]) typing-in)))
+  , ("undoing past a save leaves the file modified",
+      modified (state-after (append (press ["a", "ctrl+s"]) [FileWritten "/home/proj/a.txt" (Ok ()), Pressed "ctrl+z"]) typing-in))
+  , ("undo with nothing to undo is refused with the reason",
+      (state-after (press ["ctrl+z"]) typing-in).message == "there is nothing to undo")
+  , ("a save expects the file to hold the text that was read",
+      write-expects (Some "one\ntwo\n") (effects-after (press ["x", "ctrl+s"]) typing-in))
+  , ("after a save, the next save expects the text that was written",
+      write-expects (Some "xone\ntwo\n") (effects-after (press ["y", "ctrl+s"])
+        (state-after (append (press ["x", "ctrl+s"]) [FileWritten conflict-at (Ok ())]) typing-in)))
+  , ("when the file changed on disk nothing is lost and the reason is shown",
+      (let s = state-after (append (press ["x", "ctrl+s"]) [FileConflict conflict-at]) typing-in in
+       modified s && text-of s == ["xone", "two"] && string/has-prefix "not saved: the file changed on disk" s.message))
+  , ("saving again after that overwrites the file",
+      write-expects None (effects-after (press ["ctrl+s"])
+        (state-after (append (press ["x", "ctrl+s"]) [FileConflict conflict-at]) typing-in)))
+  , ("after overwriting, saves check the file again",
+      write-expects (Some "xone\ntwo\n") (effects-after (press ["y", "ctrl+s"])
+        (state-after (append (press ["x", "ctrl+s"]) [FileConflict conflict-at, Pressed "ctrl+s", FileWritten conflict-at (Ok ())]) typing-in)))
+  , ("a file that changed on disk is read again for the browser",
+      reads-file conflict-at (effects-after (append (press ["x", "ctrl+s"]) [FileConflict conflict-at, Pressed "esc"]) typing-in))
+  , ("discarding reads the file again, so reopening shows what is on disk",
+      reads-file conflict-at (effects-after (press ["x", "ctrl+shift+w"]) typing-in))
+  , ("closing a file with unsaved changes is refused; without them it closes",
+      (state-after (press ["x", "ctrl+w"]) typing-in).message == "this file has unsaved changes: save or discard them first"
+      && selected-name (state-after (press ["ctrl+w", "j"]) typing-in) == "b.txt")
+  , ("the view chords work while typing",
+      string/has-substring "\"view\":\"git\"" (reply "inspect" (state-after (press ["ctrl+2"]) typing-in)))
+  , ("shift with an arrow selects", selection-of (state-after (press ["shift+right", "shift+right"]) typing-in) == "on")
+  , ("a selection can run over lines", selection-of (state-after (press ["right", "shift+down", "shift+right"]) typing-in) == "ne\ntw")
+  , ("a selection made backwards reads forwards",
+      selection-of (state-after (press ["end", "shift+left", "shift+left"]) typing-in) == "ne")
+  , ("selecting down on the last line takes in the rest of it",
+      selection-of (state-after (press ["right", "shift+down", "shift+down"]) typing-in) == "ne\ntwo")
+  , ("selecting up on the first line takes in the start of it",
+      selection-of (state-after (press ["down", "right", "shift+up", "shift+up"]) typing-in) == "one\nt")
+  , ("up on the first line and down on the last go to the ends of the file",
+      place (state-after (press ["right", "up"]) typing-in) == (0, 0)
+      && place (state-after (press ["down", "down"]) typing-in) == (1, 3))
+  , ("an arrow without shift drops the selection",
+      selection-of (state-after (press ["shift+right", "right"]) typing-in) == "")
+  , ("typing replaces the selection, as one undo step",
+      (let s = state-after (press ["shift+right", "shift+right", "X"]) typing-in in
+       text-of s == ["Xe", "two"] && text-of (state-after (press ["ctrl+z"]) s) == ["one", "two"]))
+  , ("backspace deletes the selection, over lines too",
+      text-of (state-after (press ["right", "shift+down", "backspace"]) typing-in) == ["owo"])
+  , ("select all selects everything", selection-of (state-after (press ["ctrl+a"]) typing-in) == "one\ntwo")
+  , ("copy keeps the text and asks for it to go on the clipboard",
+      copies "on" (effects-after (press ["shift+right", "shift+right", "ctrl+c"]) typing-in))
+  , ("copy with nothing selected is refused with the reason",
+      (state-after (press ["ctrl+c"]) typing-in).message == "no text is selected")
+  , ("cut removes the text and paste puts it back elsewhere",
+      text-of (state-after (press ["shift+right", "shift+right", "ctrl+x", "end", "ctrl+v"]) typing-in) == ["eon", "two"])
+  , ("paste replaces a selection",
+      text-of (state-after (press ["shift+right", "ctrl+c", "down", "home", "shift+end", "ctrl+v"]) typing-in) == ["one", "o"])
+  , ("with Control, the arrows go to the ends of the line and of the file",
+      place (state-after (press ["ctrl+right"]) typing-in) == (0, 3)
+      && place (state-after (press ["super+down"]) typing-in) == (1, 3)
+      && selection-of (state-after (press ["ctrl+shift+down"]) typing-in) == "one\ntwo")
+  , ("an outside caller may not cut, paste or undo",
+      reply "do edit.undo" (state-after (press ["x"]) typing-in)
+        == "{\"ok\":false,\"error\":\"an outside caller may not edit text or use the clipboard\"}")
+  , ("find selects the first match as it is typed",
+      (let s = state-after (press ["ctrl+f", "t", "w"]) finding in selection-of s == "tw" && place s == (0, 6)))
+  , ("a match stays selected while more of it is typed",
+      place (state-after (press ["ctrl+f", "t", "w", "o"]) finding) == (0, 7))
+  , ("typing more moves on when the first match no longer fits",
+      place (state-after (press ["ctrl+f", "t", "h"]) finding) == (1, 2))
+  , ("enter finds the next match, and goes round to the top",
+      place (state-after (press ["ctrl+f", "t", "w", "o", "enter"]) finding) == (2, 3)
+      && place (state-after (press ["ctrl+f", "t", "w", "o", "enter", "enter"]) finding) == (0, 7))
+  , ("text that is not there is reported, and nothing moves",
+      (let s = state-after (press ["ctrl+f", "z"]) finding in s.message == "not found: z" && place s == (0, 0)))
+  , ("esc ends the search with the match selected, and typing replaces it",
+      text-of (state-after (press ["ctrl+f", "o", "n", "e", "esc", "1"]) finding) == ["1 two", "three", "two four"])
+  , ("find next works after the search is closed",
+      place (state-after (press ["ctrl+f", "t", "w", "o", "esc", "ctrl+g"]) finding) == (2, 3))
+  , ("find next with nothing to find is refused with the reason",
+      (state-after (press ["ctrl+g"]) finding).message == "there is nothing to find yet")
+  , ("the editor tiles the window with a selection and while finding",
+      tiles (state-after (press ["ctrl+a"]) finding) && tiles (state-after (press ["ctrl+f", "t", "w"]) finding))
+  , ("moving by line while finding drops the match's selection",
+      selection-of (state-after (press ["ctrl+f", "t", "w", "o", "down", "down"]) finding) == "")
+  , ("a file that changed on disk is reloaded when it has no unsaved changes, keeping the place",
+      (let s = state-after [Pressed "down", FileRead conflict-at (Ok "zero\none\ntwo\nthree\n")] typing-in in
+       text-of s == ["zero", "one", "two", "three"] && place s == (1, 0) && not (modified s)
+       && s.notice == "a.txt changed on disk; reloaded"))
+  , ("a file that changed on disk is left alone when it has unsaved changes",
+      (let s = state-after [Pressed "x", FileRead conflict-at (Ok "other\n")] typing-in in
+       text-of s == ["xone", "two"] && modified s && s.notice == "a.txt changed on disk; your changes are kept"))
+  , ("reading a file again with the same contents changes nothing",
+      (let s = state-after [Pressed "x", Pressed "ctrl+z", Pressed "x", FileRead conflict-at (Ok "one\ntwo\n")] typing-in in
+       text-of s == ["xone", "two"] && s.notice == ""))
+  , ("after a save, reading the file back does not count as a change",
+      (let s = state-after (append (press ["x", "ctrl+s"]) [FileWritten conflict-at (Ok ()), FileRead conflict-at (Ok "xone\ntwo\n")]) typing-in in
+       s.notice == "saved a.txt" && text-of s == ["xone", "two"]))
+  , ("the open file is watched in every view, and so is what the screen shows",
+      reads-file conflict-at (watching typing-in)
+      && reads-file conflict-at (watching (state-after (press ["ctrl+2"]) typing-in))
+      && reads-dir "/home/proj" (watching home))
+  , ("quit sets the quit flag", (state-after (press ["q"]) home).quit)
+  , ("ctrl+q quits while typing", (state-after (press ["/", "ctrl+q"]) home).quit)
+  , ("the git view tiles the window", tiles git-home)
+  , ("the cursor stays in bounds through a long run", holds-throughout cursor-in-bounds script home)
+  , ("the editor's cursor line is never above the lines shown, through a long run",
+      holds-throughout cursor-shown script home)
+  , ("the screen tiles the window exactly through a long run", holds-throughout tiles script home)
+  , ("the screen tiles the window while loading", tiles (state-after [Resized 100 30] (initial "/a/b")))
+  ]
+
+failures: List (String, Bool) -> List String
+failures cs = case cs of
+  Nil -> Nil
+  Cons (label, ok) rest -> if ok then failures rest else Cons label (failures rest)
+
+main: [IO] Int
+main = do
+  let failed = failures cases
+  let total = length-nat cases
+  let report = case failed of
+        Nil -> string/concat-all ["ok: ", string/from-nat total, " tests passed\n"]
+        _ -> string/concat-all
+          [ string/concat-all (map (\f -> string/concat-all ["FAILED: ", f, "\n"]) failed)
+          , string/from-nat (length-nat failed), " of ", string/from-nat total, " tests failed\n"
+          ]
+  _ <- ioWrite (string/to-bytes report)
+  length failed

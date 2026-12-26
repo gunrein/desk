@@ -1,0 +1,177 @@
+-- | desk/remote: requests from outside callers.
+--
+-- A request is one line of text. `respond` is pure: it takes the request
+-- and the state and returns the new state, the effects requested, and
+-- the reply. The shell reads the line from the socket and writes the
+-- reply back.
+--
+--   do NAME [count=N]   perform an action
+--   inspect             describe the state
+--   actions             list every action
+
+import algebra/arithmetic
+import data/bool
+import data/char as char
+import data/list hiding (count)
+import data/nat
+import data/option hiding (map)
+import data/result hiding (from, map)
+import data/string as string
+import relation/eq
+import relation/ord
+import text/scan (string-words)
+import desk/core (
+  Act, Action, CommitField, Effect, FilterField, NavDown, NavUp, Navigation, OnChange, OnDir, OnFile, OnNothing, OnText, State, TextField, FindField, selected-text, at-col, buffer, in-git, Verb,
+  Workspace, all-actions, available, count, cursor, in-files, keys, layer, name, step, subject, title
+)
+import desk/gate (Outside, permits)
+
+-- ------------------------------------------------------------------
+-- JSON text
+-- ------------------------------------------------------------------
+
+escape-char: Char -> String
+escape-char c =
+  let n = char/code c in
+  if n == 34 then "\\\""
+  else if n == 92 then "\\\\"
+  else if n < 32 || n == 127 then " "
+  else string/pack [c]
+
+quote: String -> String
+quote t = string/concat-all ["\"", string/concat-all (map escape-char (string/unpack t)), "\""]
+
+field: String -> String -> String
+field key value = string/concat-all [quote key, ":", value]
+
+object: List String -> String
+object fields = string/concat-all ["{", string/join fields ",", "}"]
+
+array: List String -> String
+array items = string/concat-all ["[", string/join items ",", "]"]
+
+bool-text: Bool -> String
+bool-text b = if b then "true" else "false"
+
+-- ------------------------------------------------------------------
+-- Parsing
+-- ------------------------------------------------------------------
+
+digits-value: List Char -> Nat -> Option Nat
+digits-value cs acc = case cs of
+  Nil -> Some acc
+  Cons c rest ->
+    let n = char/code c in
+    if n >= 48 && n <= 57 then digits-value rest (acc * 10 + saturating-sub n 48)
+    else None
+
+parse-nat: String -> Option Nat
+parse-nat t = if t == "" then None else digits-value (string/unpack t) 0
+
+-- | The value of `key=value` among the arguments, if present.
+argument: String -> List String -> Option String
+argument key args = case args of
+  Nil -> None
+  Cons a rest ->
+    let lead = string/concat key "=" in
+    if string/has-prefix lead a then Some (string/slice a (string/length lead) (string/length a))
+    else argument key rest
+
+find-named: String -> List Action -> Option Action
+find-named n acts = case acts of
+  Nil -> None
+  Cons a rest -> if name a == n then Some a else find-named n rest
+
+-- | The action a name and its arguments stand for.
+parse-action: String -> List String -> Result String Action
+parse-action n args = case find-named n all-actions of
+  None -> Err (string/concat "no action is named " n)
+  Some a -> case argument "count" args of
+    None -> Ok a
+    Some text -> case parse-nat text of
+      None -> Err (string/concat "count is not a number: " text)
+      Some c -> case a of
+        NavDown _ -> Ok (NavDown c)
+        NavUp _ -> Ok (NavUp c)
+        _ -> Err (string/concat n " takes no count")
+
+-- ------------------------------------------------------------------
+-- Replies
+-- ------------------------------------------------------------------
+
+failure: String -> String
+failure why = object [field "ok" "false", field "error" (quote why)]
+
+layer-name: Action -> String
+layer-name a = case layer a of
+  Workspace -> "workspace"
+  Navigation -> "navigation"
+  Verb -> "verb"
+
+describe-action: State -> Action -> String
+describe-action s a =
+  let can = case available a s of
+        Ok _ -> [field "available" "true"]
+        Err why -> [field "available" "false", field "reason" (quote why)]
+  in object (append
+    [ field "name" (quote (name a))
+    , field "title" (quote (title a))
+    , field "layer" (quote (layer-name a))
+    , field "keys" (array (map quote (keys a)))
+    ] can)
+
+describe-state: State -> String
+describe-state s =
+  let selection = case subject s of
+        OnNothing -> [field "selected" "null"]
+        OnFile p -> [field "selected" (quote p), field "selected_is_dir" "false"]
+        OnDir p -> [field "selected" (quote p), field "selected_is_dir" "true"]
+        OnChange c -> [field "selected" (quote c.path), field "staged" (bool-text c.staged), field "status" (quote c.code)]
+        OnText p -> (case buffer s of
+          Some b ->
+            [ field "selected" (quote p), field "column" (string/from-nat (at-col b))
+            , field "modified" (bool-text b.dirty), field "selected_text" (quote (selected-text b))
+            ]
+          None -> [field "selected" (quote p)])
+      typing-in = case s.field of
+        None -> "null"
+        Some FilterField -> quote "filter"
+        Some CommitField -> quote "commit"
+        Some TextField -> quote "text"
+        Some FindField -> quote "find"
+      menu-state = case s.menu of
+        None -> "false"
+        Some _ -> "true"
+  in object (append
+    [ field "ok" "true"
+    , field "view" (quote (if in-files s then "files" else if in-git s then "git" else "edit"))
+    , field "cwd" (quote s.cwd)
+    , field "cursor" (string/from-nat (cursor s))
+    , field "count" (string/from-nat (count s))
+    , field "filter" (quote s.filter)
+    , field "typing_in" typing-in
+    , field "draft" (quote s.draft)
+    , field "show_hidden" (bool-text s.show-hidden)
+    , field "menu_open" menu-state
+    , field "message" (quote s.message)
+    ] selection)
+
+-- | Perform an action for an outside caller, if the gate permits it.
+perform-action: Action -> State -> (State, List Effect, String)
+perform-action a s = case permits Outside a of
+  Err why -> (s, [], failure why)
+  Ok _ -> case step (Act a) s of
+    (s2, fx) ->
+      if s2.message == "" then (s2, fx, object [field "ok" "true"])
+      else (s2, fx, failure s2.message)
+
+respond: String -> State -> (State, List Effect, String)
+respond line s = case string-words line of
+  Cons "inspect" _ -> (s, [], describe-state s)
+  Cons "actions" _ -> (s, [], array (map (describe-action s) all-actions))
+  Cons "do" (Cons n args) -> case parse-action n args of
+    Err why -> (s, [], failure why)
+    Ok a -> perform-action a s
+  Cons "do" Nil -> (s, [], failure "do needs the name of an action")
+  Cons other _ -> (s, [], failure (string/concat "unknown request: " other))
+  Nil -> (s, [], failure "empty request")
