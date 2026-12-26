@@ -1,6 +1,8 @@
 # desk
 
-A terminal tool that combines a text editor, a file browser and a git
+`desk` is a personal tool directed by me but written by agents.
+
+`desk` is a tool that combines a text editor, a file browser, and a git
 tool under one navigation key set. The command is `desk`. It is written in
 [Cinch](https://cinch.systems).
 
@@ -267,8 +269,6 @@ What was learned while building:
   | `g` / `home`, `G` / `end` | First row, last row |
   | `/` | Filter this list |
   | `1`, `2`, `3` (`ctrl+1`, `ctrl+2`, `ctrl+3` anywhere) | Show the files, git, the open file |
-
-  The editor's chords are listed under "Status".
   | `.` | Show or hide hidden files |
   | `s`, `u`, `c` | Stage, unstage, commit |
   | `r` / `ctrl+r` | Reload |
@@ -277,6 +277,8 @@ What was learned while building:
   | `esc` | Close the menu or field, or clear the filter; from a file, go to the files |
   | `q` / `ctrl+q` | Quit |
 
+  The editor's chords are listed under "Status".
+
 - The editor has one state: typing. Every command in it is a chord or a
   named key. A second state reached with `esc`, where letters acted, was
   tried and dropped: it held too few commands to be worth a mode. If the
@@ -284,11 +286,10 @@ What was learned while building:
   command layer for one command.
 - A chord with Command is treated as the same chord with Control
   (`cmd+s` is `ctrl+s`), so no platform is detected and nothing is
-  configured. It works only for the chords the terminal passes on. Sent
-  through Rex, `cmd+s` and `cmd+z` arrive; whether the Rex application
-  passes them on from a real keyboard, and which it keeps for itself
-  (`cmd+q`, `cmd+w`, `cmd+c`, `cmd+v` are likely), is not yet checked.
-  The bar still shows `^`.
+  configured. It works only for the chords the terminal passes on. Rex
+  keeps many Command chords for itself; `rex/desk-keys.lua` passes them
+  on to `desk` (see "Command chords through Rex" under "Open"). The bar
+  still shows `^`.
 
 ### On-screen guidance
 
@@ -431,7 +432,7 @@ To work out before building:
 ## Open
 
 - **Choosing an instance**: how `desk do` picks among several running
-  instances. The agreed order is an explicit flag, then `WB_INSTANCE`, then
+  instances. The agreed order is an explicit flag, then `DESK_INSTANCE`, then
   the one instance whose project contains the current directory.
 - **Command chords through Rex**: Rex keeps many Command chords for
   itself. `rex/desk-keys.lua` binds those chords in Rex to custom actions:
@@ -448,14 +449,13 @@ To work out before building:
     it performs Rex's default with `rex.client.queue`; this was seen to
     work from a real keyboard for Command+F. In `desk` it types the chord
     with Control into the pane with the terminal's `write` method; this
-    was checked by running the same call from a script, not yet from a
-    real keyboard. Sending the Command chord on with `pane.send_key` did
+    was seen to work from a real keyboard for Command with F, A, C and
+    Shift+left. Sending the Command chord on with `pane.send_key` did
     not reach `desk`, and Rex 1.0.2 has no `input` method.
   - Command+V is not bound, because Rex's paste already reaches `desk`.
     Command with left and right are not handled: Rex's default sends a
     key to the terminal and its reference does not say which.
-- **Showing `⌘` in the bar** in place of `^` on a Mac, once it is known
-  which Command chords reach `desk`.
+- **Showing `⌘` in the bar** in place of `^` on a Mac.
 - **More editing commands**: by word, replace, search backwards.
 - **Action keys inside a menu**: a menu's characters filter it, so an
   action's own key does not work while the menu is open. This is accepted
@@ -473,3 +473,9 @@ To work out before building:
 - Hosting an agent in a `desk` pane, and the model loop of an agent harness.
 - Enforcing confinement of programs. `desk` states the policy; another tool
   enforces it.
+
+## License
+
+Copyright 2026 Greg Unrein.
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
