@@ -1,0 +1,413 @@
+-- | desk: the desk shell.
+--
+-- The shell owns the terminal and performs effects. All decisions are
+-- made by the pure core in `desk/core`.
+
+import algebra/arithmetic
+import data/bool
+import data/list
+import data/machine (checked-u64-to-i64)
+import data/nat
+import data/nat as nat
+import data/option hiding (map)
+import data/path (from-string)
+import data/result hiding (from, map)
+import data/string as string
+import effect/env as env
+import effect/file-path (filepath-abs)
+import effect/fs (IsDirectory, file-meta-kind, file-meta-size)
+import effect/fs as fs
+import effect/process as process
+import text/base64 as base64
+import relation/eq
+import relation/ord
+import terminal-ui/app (
+  App, ProgramConfig, RuntimeState, cmd-none, cmd-quit, cmd-set-title, config-default,
+  config-from-capabilities, config-kitty-keyboard, config-mouse-cell, dispatch-events, exec-cmd,
+  now-ms, poll-stream-step, render-frame, resolve-startup-theme, term-enter-seq,
+  term-teardown-final, view-text
+)
+import terminal-ui/app as app
+import terminal-ui/event (Event, Key, Paste, Resize, input-parser-new, key-event-to-string, key-is-release)
+import terminal-ui/term (detect-capabilities, enter-raw, exit-raw, unwatch-winch, watch-winch, write-str)
+import terminal-ui/term as term
+import desk/core (
+  CommitChanges, SetClipboard, Settled, DirRead, Effect, Entry, FileConflict, FileWritten, Pasted, WriteFile, FileRead, GitDiff, GitDiffRead, GitDone, GitStatus, GitStatusRead, Msg,
+  Pressed, ReadDir, ReadFile, Resized, StageChange, State, UnstageChange, area-key, join-path, watching,
+  start, step
+)
+import desk/gate (Allow, Deny, Keyboard, Outside, Principal, judge)
+import desk/remote (respond)
+import desk/socket as socket
+import desk/view (render)
+
+-- ------------------------------------------------------------------
+-- Model and messages
+-- ------------------------------------------------------------------
+
+-- | The core state, plus the effects it has requested and the shell has
+-- not yet performed, each with who caused it.
+data Shell = {
+  state: State,
+  pending: List (Principal, Effect),
+  polled-at: Nat,
+}
+
+-- | How often, in milliseconds, the reads behind the screen are repeated
+-- so that it follows changes made outside desk.
+poll-ms: Nat
+poll-ms = 2000
+
+caused-by: Principal -> List Effect -> List (Principal, Effect)
+caused-by who fx = map (\e -> (who, e)) fx
+
+data ShellMsg
+  | Core: Msg -> ShellMsg
+
+apply: Msg -> Shell -> Shell
+apply msg sh = case step msg sh.state of
+  (s2, fx) -> Shell { ..sh, state = s2, pending = append sh.pending (caused-by Keyboard fx) }
+
+update: ShellMsg -> Shell -> (Shell, app/Cmd ShellMsg)
+update msg sh =
+  let sh2 = case msg of
+        Core m -> apply m sh
+  in (sh2, if sh2.state.quit then cmd-quit else cmd-none)
+
+on-event: Event -> Option ShellMsg
+on-event ev = case ev of
+  Key ke -> if key-is-release ke then None else Some (Core (Pressed (key-event-to-string ke)))
+  Resize w h -> Some (Core (Resized w h))
+  Paste text -> Some (Core (Pasted text))
+  _ -> None
+
+-- ------------------------------------------------------------------
+-- Performing effects
+-- ------------------------------------------------------------------
+
+preview-limit: Nat
+preview-limit = 262144
+
+u64-to-nat: U64 -> Nat
+u64-to-nat w = case checked-u64-to-i64 w of
+  Some i -> if 0 <= i then nat/from-i64 i else 0
+  None -> 0
+
+fs-error: fs/Error -> String
+fs-error e = case e of
+  fs/NotFound -> "not found"
+  fs/PermissionDenied -> "permission denied"
+  fs/AlreadyExists -> "already exists"
+  fs/NotADirectory -> "not a directory"
+  fs/IsADirectory -> "is a directory"
+  fs/InvalidName -> "invalid path"
+  fs/IoError -> "cannot be read"
+
+stat-entries: String -> List String -> [IO] List Entry
+stat-entries dir names = case names of
+  Nil -> Nil
+  Cons n rest -> do
+    info <- fs/metadata (from-string (join-path dir n))
+    let e = case info of
+          Err _ -> Entry { name = n, is-dir = False, size = 0 }
+          Ok m ->
+            let is-d = case file-meta-kind m of
+                  IsDirectory -> True
+                  _ -> False
+            in Entry { name = n, is-dir = is-d, size = u64-to-nat (file-meta-size m) }
+    others <- stat-entries dir rest
+    Cons e others
+
+read-dir: String -> [IO] Result String (List Entry)
+read-dir dir = case fs/list (from-string dir) of
+  Err e -> Err (fs-error e)
+  Ok names -> do
+    es <- stat-entries dir names
+    Ok es
+
+read-preview: String -> [IO] Result String String
+read-preview path = case fs/metadata (from-string path) of
+  Err e -> Err (fs-error e)
+  Ok m ->
+    let size = u64-to-nat (file-meta-size m) in
+    if size > preview-limit then
+      Err (string/concat-all ["too large to preview (", string/from-nat size, " bytes)"])
+    else case fs/read (from-string path) of
+      Err e -> Err (fs-error e)
+      Ok bytes -> case string/from-bytes bytes of
+        Some text -> Ok text
+        None -> Err "not text"
+
+-- | Run a program and return what it printed. This is the only place
+-- desk starts a process.
+run-program: String -> List String -> [IO] Result String String
+run-program program args = case process/run (process/command (from-string program) args) "" of
+  Err _ -> Err (string/concat program " could not be started")
+  Ok (status, out) ->
+    if status == 0 then
+      case string/from-bytes out of
+        Some text -> Ok text
+        None -> Err "not text"
+    else Err (string/concat-all [program, " failed with status ", string/from-nat (u64-to-nat status)])
+
+git: String -> List String -> [IO] Result String String
+git dir args = run-program "git" (append ["-C", dir, "-c", "core.quotePath=false"] args)
+
+-- | A path as git gave it in the status: relative to the top of the
+-- repository, and taken literally.
+from-top: String -> String
+from-top path = string/concat ":(top,literal)" path
+
+-- | Report a git command that changed the repository. `what` is shown
+-- to the person when it succeeds; it may be empty.
+done: String -> Result String String -> Msg
+done what res = case res of
+  Ok _ -> GitDone (Ok what)
+  Err why -> GitDone (Err why)
+
+-- | What to tell the core when the gate denies an effect.
+denied: String -> Effect -> Msg
+denied why e = case e of
+  ReadDir p -> DirRead p (Err why)
+  ReadFile p -> FileRead p (Err why)
+  GitStatus _ -> GitStatusRead (Err why)
+  GitDiff _ p staged -> GitDiffRead (area-key staged p) (Err why)
+  StageChange _ _ -> GitDone (Err why)
+  UnstageChange _ _ -> GitDone (Err why)
+  CommitChanges _ _ -> GitDone (Err why)
+  WriteFile p _ _ -> FileWritten p (Err why)
+  SetClipboard _ -> Settled
+
+-- | Whether a file holds the text expected. `None` expects nothing.
+holds: String -> Option String -> [IO] Bool
+holds p expected = case expected of
+  None -> True
+  Some base -> case fs/read (from-string p) of
+    Err _ -> False
+    Ok bytes -> case string/from-bytes bytes of
+      Some now -> now == base
+      None -> False
+
+write-file: String -> String -> [IO] Msg
+write-file p text = case fs/write (from-string p) (string/to-bytes text) of
+  Ok _ -> FileWritten p (Ok ())
+  Err e -> FileWritten p (Err (fs-error e))
+
+-- | Perform one effect, if the gate allows it, and report the result.
+perform: Principal -> Effect -> [IO] Msg
+perform who e = case judge who e of
+  Deny why -> denied why e
+  Allow -> case e of
+    ReadDir p -> do
+      res <- read-dir p
+      DirRead p res
+    ReadFile p -> do
+      res <- read-preview p
+      FileRead p res
+    GitStatus dir -> do
+      res <- git dir ["status", "--porcelain=v1", "--untracked-files=all"]
+      GitStatusRead res
+    GitDiff dir p staged -> do
+      res <- git dir (append (if staged then ["diff", "--no-color", "--cached", "--"] else ["diff", "--no-color", "--"]) [from-top p])
+      GitDiffRead (area-key staged p) res
+    StageChange dir p -> do
+      res <- git dir ["add", "--", from-top p]
+      done "" res
+    UnstageChange dir p -> do
+      res <- git dir ["restore", "--staged", "--", from-top p]
+      done "" res
+    CommitChanges dir message -> do
+      res <- git dir ["commit", "--quiet", "-m", message]
+      done "committed" res
+    SetClipboard text -> do
+      _ <- write-str (string/concat-all ["\u{1b}]52;c;", base64/encode (string/to-bytes text), "\u{7}"])
+      Settled
+    WriteFile p text expected -> do
+      same <- holds p expected
+      if same then write-file p text else FileConflict p
+
+-- | Perform pending effects until none are left. Results can request
+-- more effects; `fuel` bounds the rounds.
+#[diverges]
+settle: Nat -> Shell -> [IO] Shell
+settle fuel sh = case sh.pending of
+  Nil -> sh
+  Cons (who, e) rest ->
+    if fuel == 0 then Shell { ..sh, pending = Nil }
+    else do
+      msg <- perform who e
+      settle (saturating-sub fuel 1) (apply msg (Shell { ..sh, pending = rest }))
+
+-- ------------------------------------------------------------------
+-- Event loop
+-- ------------------------------------------------------------------
+
+view: Shell -> app/View
+view sh = view-text (render sh.state)
+
+-- | Perform the model's pending effects and mark the screen for redraw.
+settle-runtime: RuntimeState Shell ShellMsg -> [IO] RuntimeState Shell ShellMsg
+settle-runtime st = case st.model.pending of
+  Nil -> st
+  _ -> do
+    sh <- settle 64 st.model
+    RuntimeState { ..st, model = sh, needs-redraw = True }
+
+-- | Apply the messages the runtime has queued from input events.
+#[diverges]
+drain: App Shell ShellMsg -> Nat -> RuntimeState Shell ShellMsg -> [IO] RuntimeState Shell ShellMsg
+drain program now st = case st.queued-msgs of
+  Nil -> st
+  Cons m rest -> case program.app-update m st.model of
+    (model2, cmd) -> do
+      st2 <- exec-cmd program cmd now (RuntimeState { ..st, model = model2, queued-msgs = rest, needs-redraw = True })
+      drain program now st2
+
+-- | Answer one outside caller, if one is waiting.
+serve: Option I64 -> RuntimeState Shell ShellMsg -> [IO] RuntimeState Shell ShellMsg
+serve listener st = case listener of
+  None -> st
+  Some fd -> case socket/accept-one fd of
+    None -> st
+    Some caller -> do
+      line <- socket/read-line caller
+      case respond line st.model.state of
+        (s2, fx, reply) -> do
+          _ <- socket/write-text caller (string/concat reply "\n")
+          _ <- socket/close caller
+          let sh = Shell { ..st.model, state = s2, pending = append st.model.pending (caused-by Outside fx) }
+          RuntimeState { ..st, model = sh, needs-redraw = True }
+
+-- | From time to time, ask again for the reads behind the screen.
+poll: Nat -> RuntimeState Shell ShellMsg -> RuntimeState Shell ShellMsg
+poll now st =
+  let sh = st.model in
+  if now < sh.polled-at + poll-ms then st
+  else RuntimeState
+    { ..st, model = Shell { ..sh, polled-at = now, pending = append sh.pending (caused-by Keyboard (watching sh.state)) } }
+
+#[diverges]
+event-loop: Option I64 -> Nat -> App Shell ShellMsg -> RuntimeState Shell ShellMsg -> [IO] RuntimeState Shell ShellMsg
+event-loop listener frame-ms program st =
+  if st.quit || st.model.state.quit then st
+  else case poll-stream-step frame-ms program st of
+    (False, _, st-end) -> st-end
+    (True, now, st-ev) -> do
+      st-in <- drain program now st-ev
+      st-out <- serve listener st-in
+      st-fx <- settle-runtime (poll now st-out)
+      st-drawn <- if st-fx.needs-redraw && not st-fx.quit then render-frame program st-fx else st-fx
+      event-loop listener frame-ms program st-drawn
+
+config: ProgramConfig
+config = config-default |> config-kitty-keyboard True |> config-mouse-cell False
+
+first-shell: String -> Shell
+first-shell dir = case start dir of
+  (s0, fx) -> Shell { state = s0, pending = caused-by Keyboard fx, polled-at = 0 }
+
+run: String -> [IO] Shell
+run dir = do
+  let program = app/new
+        (first-shell dir, cmd-set-title "desk")
+        update
+        on-event
+        view
+  path <- socket-path
+  listener <- socket/listen-at path
+  caps <- detect-capabilities
+  let cfg = config-from-capabilities caps config
+  theme <- resolve-startup-theme cfg
+  winch <- watch-winch
+  raw <- enter-raw
+  let prof = case cfg.profile of
+        Some p -> p
+        None -> caps.profile
+  sz <- term/size
+  _ <- write-str (term-enter-seq cfg cfg.alt-screen)
+  t0 <- now-ms
+  case program.app-init of
+    (model0, cmd0) -> do
+      let st0 = RuntimeState
+            { model = model0
+            , quit = False
+            , alt-screen = cfg.alt-screen
+            , size = sz
+            , profile = prof
+            , theme = theme
+            , prev-buf = None
+            , inline-lines = 0
+            , inline-cursor-row = 0
+            , pending-scroll = Nil
+            , ticks = Nil
+            , queued-msgs = Nil
+            , raw = raw
+            , winch = winch
+            , cfg = cfg
+            , caps = caps
+            , input = input-parser-new
+            , esc-since = None
+            , needs-redraw = True
+            }
+      st1 <- exec-cmd program cmd0 t0 st0
+      st2 <- dispatch-events program [Resize sz.width sz.height] st1
+      st2b <- drain program t0 st2
+      st3 <- settle-runtime st2b
+      st4 <- render-frame program st3
+      final <- event-loop listener 16 program st4
+      _ <- case listener of
+        Some fd -> do
+          _ <- socket/close fd
+          socket/remove path
+        None -> ()
+      _ <- term-teardown-final cfg final
+      _ <- exit-raw final.raw
+      _ <- unwatch-winch final.winch
+      final.model
+
+-- | Where a running desk listens: `DESK_SOCKET`, or `desk.sock` in the
+-- user's temporary directory.
+socket-path: [IO] String
+socket-path = do
+  given <- env/lookup "DESK_SOCKET"
+  tmp <- env/lookup "TMPDIR"
+  case given of
+    Ok (Some p) -> p
+    _ -> case tmp of
+      Ok (Some d) -> if string/has-suffix "/" d then string/concat d "desk.sock" else string/concat d "/desk.sock"
+      _ -> "/tmp/desk.sock"
+
+-- | Send a request to the running desk and print its reply.
+client: List String -> [IO] Int
+client words = do
+  path <- socket-path
+  res <- socket/call path (string/join words " ")
+  case res of
+    Err why -> do
+      _ <- ioWrite (string/to-bytes (string/concat-all ["desk: ", why, "\n"]))
+      2
+    Ok reply -> do
+      _ <- ioWrite (string/to-bytes reply)
+      if string/has-prefix "{\"ok\":false" reply then 1 else 0
+
+is-request: String -> Bool
+is-request w = w == "do" || w == "inspect" || w == "actions"
+
+main: [IO] Int
+main = do
+  given <- process/args
+  let words = case given of
+        Ok ws -> ws
+        Err _ -> []
+  case words of
+    Cons w _ | is-request w -> client words
+    Cons d _ -> browse d
+    Nil -> browse "."
+
+browse: String -> [IO] Int
+browse given = do
+  dir <- case filepath-abs given of
+    Ok p -> p
+    Err _ -> given
+  _ <- run dir
+  0

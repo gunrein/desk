@@ -1,0 +1,281 @@
+-- | desk/socket: a Unix stream socket through libc. macOS only.
+--
+-- The standard library's sockets block in `accept`. The event loop has one
+-- thread, so the listener here is non-blocking: `accept-one` returns at
+-- once when no caller is waiting.
+
+import algebra/arithmetic
+import data/bool
+import data/bytes (bytes-data)
+import data/bytes as bytes
+import data/machine (wrapping-add-i64)
+import data/nat as nat
+import data/option hiding (map)
+import data/result hiding (from, map)
+import data/string as string
+import relation/eq
+import relation/ord
+import text/scan (string-lines)
+
+-- ------------------------------------------------------------------
+-- libc
+-- ------------------------------------------------------------------
+
+-- socket(AF_UNIX, SOCK_STREAM, 0). The argument is not used.
+prim c-socket: I64 -> I64
+  unsafe llvm {
+    %r = call i32 @socket(i32 1, i32 1, i32 0)
+    %x = sext i32 %r to i64
+    ret i64 %x
+  } when os darwin uses (socket: I32 -> I32 -> I32 -> I32)
+  llvm { ret i64 -1 }
+
+-- bind(fd, address, 106)
+prim c-bind: I64 -> I64 -> I64
+  unsafe llvm {
+    %f = trunc i64 %0 to i32
+    %p = inttoptr i64 %1 to ptr
+    %r = call i32 @bind(i32 %f, ptr %p, i32 106)
+    %x = sext i32 %r to i64
+    ret i64 %x
+  } when os darwin uses (bind: I32 -> I64 -> U32 -> I32)
+  llvm { ret i64 -1 }
+
+-- connect(fd, address, 106)
+prim c-connect: I64 -> I64 -> I64
+  unsafe llvm {
+    %f = trunc i64 %0 to i32
+    %p = inttoptr i64 %1 to ptr
+    %r = call i32 @connect(i32 %f, ptr %p, i32 106)
+    %x = sext i32 %r to i64
+    ret i64 %x
+  } when os darwin uses (connect: I32 -> I64 -> U32 -> I32)
+  llvm { ret i64 -1 }
+
+-- listen(fd, 8)
+prim c-listen: I64 -> I64
+  unsafe llvm {
+    %f = trunc i64 %0 to i32
+    %r = call i32 @listen(i32 %f, i32 8)
+    %x = sext i32 %r to i64
+    ret i64 %x
+  } when os darwin uses (listen: I32 -> I32 -> I32)
+  llvm { ret i64 -1 }
+
+-- accept(fd, NULL, NULL)
+prim c-accept: I64 -> I64
+  unsafe llvm {
+    %f = trunc i64 %0 to i32
+    %r = call i32 @accept(i32 %f, ptr null, ptr null)
+    %x = sext i32 %r to i64
+    ret i64 %x
+  } when os darwin uses (accept: I32 -> I64 -> I64 -> I32)
+  llvm { ret i64 -1 }
+
+-- ioctl(fd, FIONBIO, flag): flag points at an int, 1 for non-blocking.
+-- The call is written as variadic so that Apple arm64 passes the pointer
+-- on the stack.
+prim c-set-nonblocking: I64 -> I64 -> I64
+  unsafe llvm {
+    %f = trunc i64 %0 to i32
+    %p = inttoptr i64 %1 to ptr
+    %r = call i32 (i32, i64, ...) @ioctl(i32 %f, i64 2147772030, ptr %p)
+    %x = sext i32 %r to i64
+    ret i64 %x
+  } when os darwin uses (ioctl: I32 -> I64 -> I64 -> I32)
+  llvm { ret i64 -1 }
+
+-- setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, flag, 4): a caller that hangs
+-- up must not end desk with SIGPIPE.
+prim c-no-sigpipe: I64 -> I64 -> I64
+  unsafe llvm {
+    %f = trunc i64 %0 to i32
+    %p = inttoptr i64 %1 to ptr
+    %r = call i32 @setsockopt(i32 %f, i32 65535, i32 4130, ptr %p, i32 4)
+    %x = sext i32 %r to i64
+    ret i64 %x
+  } when os darwin uses (setsockopt: I32 -> I32 -> I32 -> I64 -> U32 -> I32)
+  llvm { ret i64 -1 }
+
+prim c-read: I64 -> I64 -> I64 -> I64
+  unsafe llvm {
+    %f = trunc i64 %0 to i32
+    %p = inttoptr i64 %1 to ptr
+    %r = call i64 @read(i32 %f, ptr %p, i64 %2)
+    ret i64 %r
+  } when os darwin uses (read: I32 -> I64 -> U64 -> I64)
+  llvm { ret i64 -1 }
+
+prim c-write: I64 -> I64 -> I64 -> I64
+  unsafe llvm {
+    %f = trunc i64 %0 to i32
+    %p = inttoptr i64 %1 to ptr
+    %r = call i64 @write(i32 %f, ptr %p, i64 %2)
+    ret i64 %r
+  } when os darwin uses (write: I32 -> I64 -> U64 -> I64)
+  llvm { ret i64 -1 }
+
+prim c-close: I64 -> I64
+  unsafe llvm {
+    %f = trunc i64 %0 to i32
+    %r = call i32 @close(i32 %f)
+    %x = sext i32 %r to i64
+    ret i64 %x
+  } when os darwin uses (close: I32 -> I32)
+  llvm { ret i64 -1 }
+
+prim c-unlink: I64 -> I64
+  unsafe llvm {
+    %p = inttoptr i64 %0 to ptr
+    %r = call i32 @unlink(ptr %p)
+    %x = sext i32 %r to i64
+    ret i64 %x
+  } when os darwin uses (unlink: I64 -> I32)
+  llvm { ret i64 -1 }
+
+-- | Keep a buffer alive until a call that was given its address returns.
+hold: forall a. Bytes -> a -> a
+hold b x = case bytes/len b of _ -> x
+
+-- ------------------------------------------------------------------
+-- Addresses
+-- ------------------------------------------------------------------
+
+-- | A `sockaddr_un` for a path: a length byte (106), the family byte
+-- (AF_UNIX is 1), then the path padded with zero bytes to 104.
+address: String -> Option Bytes
+address path =
+  let n = string/byte-length path in
+  if n == 0 || n > 103 then None
+  else Some (string/to-bytes (string/concat-all
+    ["j\u{1}", path, string/repeat (saturating-sub 104 n) "\u{0}"]))
+
+c-string: String -> Bytes
+c-string t = string/to-bytes (string/concat t "\u{0}")
+
+int-one: Bytes
+int-one = string/to-bytes "\u{1}\u{0}\u{0}\u{0}"
+
+int-zero: Bytes
+int-zero = string/to-bytes "\u{0}\u{0}\u{0}\u{0}"
+
+-- ------------------------------------------------------------------
+-- Listening
+-- ------------------------------------------------------------------
+
+remove: String -> [IO] Unit
+remove path =
+  let c = c-string path
+      r = hold c (c-unlink (bytes-data c))
+  in if r < 0 then () else ()
+
+close: I64 -> [IO] Unit
+close fd = if c-close fd < 0 then () else ()
+
+-- | Listen on a path, replacing any socket file already there.
+listen-at: String -> [IO] Option I64
+listen-at path = case address path of
+  None -> None
+  Some sa -> do
+    _ <- remove path
+    bind-listener sa (c-socket 0)
+
+bind-listener: Bytes -> I64 -> [IO] Option I64
+bind-listener sa fd =
+  if fd < 0 then None
+  else
+    let one = int-one
+        ok = hold sa (c-bind fd (bytes-data sa)) >= 0
+          && c-listen fd >= 0
+          && hold one (c-set-nonblocking fd (bytes-data one)) >= 0
+    in if ok then Some fd
+       else do
+         _ <- close fd
+         None
+
+-- | The next waiting caller, if there is one. Never blocks.
+accept-one: I64 -> [IO] Option I64
+accept-one listener =
+  let c = c-accept listener in
+  if c < 0 then None
+  else
+    let zero = int-zero
+        one = int-one
+        blocking = hold zero (c-set-nonblocking c (bytes-data zero))
+        quiet = hold one (c-no-sigpipe c (bytes-data one))
+    in if blocking < 0 || quiet < 0 then Some c else Some c
+
+-- ------------------------------------------------------------------
+-- Reading and writing
+-- ------------------------------------------------------------------
+
+read-chunk: I64 -> Nat -> [IO] Option String
+read-chunk fd size =
+  let size-i = case nat/checked-to-i64 size of
+        Some v -> v
+        None -> 0
+      buf = bytes/new size
+      n = hold buf (c-read fd (bytes-data buf) size-i)
+  in if n <= 0 then None
+     else case nat/checked-from-i64 n of
+       None -> None
+       Some got -> string/from-bytes-range buf 0 got
+
+-- | The first line a caller sends.
+read-line: I64 -> [IO] String
+read-line fd = case read-chunk fd 4096 of
+  None -> ""
+  Some text -> case string-lines text of
+    Cons l _ -> l
+    Nil -> ""
+
+#[diverges]
+read-all: I64 -> String -> [IO] String
+read-all fd acc = case read-chunk fd 65536 of
+  None -> acc
+  Some text -> read-all fd (string/concat acc text)
+
+-- | Write a buffer from an offset until all of it is sent.
+#[diverges]
+write-from: I64 -> Bytes -> Nat -> Nat -> [IO] Unit
+write-from fd b off len =
+  if off >= len then ()
+  else
+    let base = bytes-data b
+        off-i = case nat/checked-to-i64 off of
+          Some v -> v
+          None -> 0
+        rest-i = case nat/checked-to-i64 (saturating-sub len off) of
+          Some v -> v
+          None -> 0
+        n = hold b (c-write fd (wrapping-add-i64 base off-i) rest-i)
+    in if n <= 0 then ()
+       else case nat/checked-from-i64 n of
+         Some sent -> write-from fd b (off + sent) len
+         None -> ()
+
+write-bytes: I64 -> Bytes -> [IO] Unit
+write-bytes fd b = write-from fd b 0 (bytes/len b)
+
+write-text: I64 -> String -> [IO] Unit
+write-text fd text = write-bytes fd (string/to-bytes text)
+
+-- ------------------------------------------------------------------
+-- Calling
+-- ------------------------------------------------------------------
+
+-- | Send one request line to a listening desk and return its reply.
+call: String -> String -> [IO] Result String String
+call path line = case address path of
+  None -> Err "the socket path is too long"
+  Some sa ->
+    let fd = c-socket 0 in
+    if fd < 0 then Err "cannot open a socket"
+    else if hold sa (c-connect fd (bytes-data sa)) < 0 then do
+      _ <- close fd
+      Err (string/concat "no desk is listening at " path)
+    else do
+      _ <- write-text fd (string/concat line "\n")
+      reply <- read-all fd ""
+      _ <- close fd
+      Ok reply
