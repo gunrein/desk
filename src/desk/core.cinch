@@ -23,7 +23,7 @@ import data/result hiding (from, map)
 import data/string as string
 import relation/eq
 import relation/ord
-import text/scan (string-lines, string-words)
+import text/scan (string-lines, string-normalize-newlines, string-split-on, string-words)
 
 -- ------------------------------------------------------------------
 -- Base facts
@@ -43,9 +43,11 @@ data Listing
   | Unreadable: String -> Listing
 
 -- | One row of the git view: a path that differs, in the index (staged)
--- or in the working tree. `code` is git's one-letter status.
+-- or in the working tree. `code` is git's one-letter status. `was` is
+-- the old path of a renamed file.
 data Change = {
   path: String,
+  was: Option String,
   staged: Bool,
   code: String,
 }
@@ -96,8 +98,9 @@ data EditKind
 -- | A file being edited. `lines` is never empty. `col` is the column the
 -- cursor wants; on a shorter line it sits at the end. `top` is the first
 -- line shown. `anchor` is the other end of the selection, if there is
--- one; the cursor is the end that moves. `base` is the file's text when it was last read or
--- written; `conflict` records that the file on disk no longer matches it.
+-- one; the cursor is the end that moves. `base` is the file's text when it
+-- was last read or written; `conflict` records that a save found the file
+-- on disk no longer matches it.
 data Buffer = {
   lines: List String,
   row: Nat,
@@ -123,15 +126,15 @@ data Menu = {
 -- | What the core asks the shell to do. The first four read; the next
 -- four change the repository or a file. `WriteFile` carries the path,
 -- the new text, and the text the file is expected to hold now; the write
--- happens only if it does. `None` writes whatever the file holds. The first argument of a git effect is the
--- directory to run git in.
+-- happens only if it does. `None` writes whatever the file holds. The
+-- first argument of a git effect is the directory to run git in.
 data Effect
   | ReadDir: String -> Effect
   | ReadFile: String -> Effect
   | GitStatus: String -> Effect
-  | GitDiff: String -> String -> Bool -> Effect
-  | StageChange: String -> String -> Effect
-  | UnstageChange: String -> String -> Effect
+  | GitDiff: String -> Change -> Effect
+  | StageChange: String -> Change -> Effect
+  | UnstageChange: String -> Change -> Effect
   | CommitChanges: String -> String -> Effect
   | WriteFile: String -> String -> Option String -> Effect
   | SetClipboard: String -> Effect
@@ -260,7 +263,9 @@ data Action
   | TextDelete: Action
   | AppQuit: Action
 
--- | What the shell tells the core.
+-- | What the shell tells the core. `FileWritten` carries the text that
+-- was written and `Committed` the message that was used, so that what the
+-- core records is what happened, whatever has changed in the meantime.
 data Msg
   | Act: Action -> Msg
   | Pressed: String -> Msg
@@ -270,8 +275,9 @@ data Msg
   | FileRead: String -> Result String String -> Msg
   | GitStatusRead: Result String String -> Msg
   | GitDiffRead: String -> Result String String -> Msg
-  | GitDone: Result String String -> Msg
-  | FileWritten: String -> Result String Unit -> Msg
+  | GitDone: Result String Unit -> Msg
+  | Committed: String -> Result String Unit -> Msg
+  | FileWritten: String -> String -> Result String Unit -> Msg
   | FileConflict: String -> Msg
   | Settled: Msg
 
@@ -601,12 +607,13 @@ buffer-of d = Buffer
   }
 
 -- | The text of a buffer as it is written to the file, with the line
--- endings the file had.
+-- endings the file had. A file emptied in the editor is written empty,
+-- but one that held a single empty line keeps it.
 buffer-text: Buffer -> String
 buffer-text b =
   let eol = if b.crlf then "\u{d}\n" else "\n"
       body = string/join b.lines eol
-  in if b.final-newline && not (body == "") then string/concat body eol else body
+  in if b.final-newline && (not (body == "") || b.base == eol) then string/concat body eol else body
 
 -- ------------------------------------------------------------------
 -- Git status
@@ -619,38 +626,57 @@ area-key staged path = string/concat (if staged then "S:" else "U:") path
 change-key: Change -> String
 change-key c = area-key c.staged c.path
 
--- | Remove the quotes git puts around a path that has a space in it.
--- Escapes inside the quotes are not decoded.
-unquote: String -> String
-unquote t =
-  let n = string/length t in
-  if n >= 2 && string/has-prefix "\"" t && string/has-suffix "\"" t then string/slice t 1 (saturating-sub n 1)
-  else t
+-- | Every path a change concerns. A rename concerns both of its paths:
+-- git records it as one file removed and another added.
+change-paths: Change -> List String
+change-paths c = case c.was of
+  Some old -> [c.path, old]
+  None -> [c.path]
 
--- | The path a status line names. A rename is written `old -> new`.
-status-path: String -> String
-status-path text = case string/substring-index " -> " text of
-  Some i -> unquote (string/slice text (i + 4) (string/length text))
-  None -> unquote text
+-- | The rows one status entry stands for. X is the status in the index,
+-- Y in the working tree.
+status-rows: String -> String -> String -> Option String -> List Change
+status-rows x y path was =
+  let old-if = \code -> if code == "R" then was else None
+      in-index = if x == " " || x == "?" then [] else [Change { path = path, was = old-if x, staged = True, code = x }]
+      in-tree = if y == " " then [] else [Change { path = path, was = old-if y, staged = False, code = y }]
+  in append in-index in-tree
 
--- | The rows one line of `git status --porcelain=v1` stands for. The line
--- is `XY path`: X is the status in the index, Y in the working tree.
-status-line: String -> List Change
-status-line line =
-  if string/length line < 4 then []
-  else
-    let x = string/slice line 0 1
-        y = string/slice line 1 2
-        p = status-path (string/slice line 3 (string/length line))
-        in-index = if x == " " || x == "?" then [] else [Change { path = p, staged = True, code = x }]
-        in-tree = if y == " " then [] else [Change { path = p, staged = False, code = y }]
-    in append in-index in-tree
+-- | The rows of `git status --porcelain=v1 -z`. Each entry is `XY path`
+-- and ends with a zero character, and paths are written as they are. A
+-- rename or a copy is followed by an entry that is only the old path.
+status-entries: List String -> List Change
+status-entries parts = case parts of
+  Nil -> []
+  Cons part rest ->
+    if string/length part < 4 then status-entries rest
+    else
+      let x = string/slice part 0 1
+          y = string/slice part 1 2
+          path = string/slice part 3 (string/length part)
+          has-old = x == "R" || x == "C" || y == "R" || y == "C"
+      in if has-old then
+           (case rest of
+             Cons old rest2 -> append (status-rows x y path (Some old)) (status-entries rest2)
+             Nil -> status-rows x y path None)
+         else append (status-rows x y path None) (status-entries rest)
 
 -- | Parse the status text. Staged changes come first.
 parse-status: String -> List Change
 parse-status text =
-  let rows = concat-map status-line (string-lines text) in
+  let rows = status-entries (string-split-on "\u{0}" text) in
   append (filter (\c -> c.staged) rows) (filter (\c -> not c.staged) rows)
+
+-- | The line of a program's output that says why it failed: git's own
+-- error if there is one, otherwise the last line, which is where a hook
+-- usually puts its verdict.
+failure-line: String -> Option String
+failure-line text =
+  let said = filter (\l -> not (is-blank l)) (map strip-cr (string-lines (string-normalize-newlines text)))
+      named = filter (\l -> string/has-prefix "fatal: " l || string/has-prefix "error: " l) said
+  in case named of
+    Cons l _ -> Some l
+    Nil -> nth (saturating-sub (length-nat said) 1) said
 
 -- ------------------------------------------------------------------
 -- Derived facts
@@ -830,7 +856,7 @@ wanted s =
     case subject s of
       OnChange c ->
         if c.code == "?" then [GitStatus s.cwd]
-        else [GitStatus s.cwd, GitDiff s.cwd c.path c.staged]
+        else [GitStatus s.cwd, GitDiff s.cwd c]
       _ -> [GitStatus s.cwd]
 
 -- | The key of an effect in `requested`.
@@ -839,9 +865,9 @@ effect-key e = case e of
   ReadDir p -> p
   ReadFile p -> p
   GitStatus _ -> "git:status"
-  GitDiff _ p staged -> string/concat "git:diff:" (area-key staged p)
-  StageChange _ p -> string/concat "git:stage:" p
-  UnstageChange _ p -> string/concat "git:unstage:" p
+  GitDiff _ c -> string/concat "git:diff:" (change-key c)
+  StageChange _ c -> string/concat "git:stage:" c.path
+  UnstageChange _ c -> string/concat "git:unstage:" c.path
   CommitChanges _ _ -> "git:commit"
   WriteFile p _ _ -> string/concat "write:" p
   SetClipboard _ -> "clipboard"
@@ -936,7 +962,7 @@ available a s = case a of
     if not (in-git s) then Err "only in the git view"
     else if any-staged s then Ok ()
     else Err "nothing is staged"
-  FilterStart -> if in-edit s then Err "searching in a file is not built yet" else Ok ()
+  FilterStart -> if in-edit s then Err "a file is searched with find, not filtered" else Ok ()
   EditSave -> (case has-buffer s of
     Err why -> Err why
     Ok _ -> (case buffer s of
@@ -1054,7 +1080,7 @@ title a = case a of
   NavUp _ -> "Move up"
   NavTop -> "Go to the first row"
   NavBottom -> "Go to the last row"
-  NavIn -> "Open, or start typing in a file"
+  NavIn -> "Open"
   NavOut -> "Go out: to the parent directory, or from a file to the files"
   FilesToggleHidden -> "Show or hide hidden files"
   GitStage -> "Stage this change"
@@ -1092,7 +1118,7 @@ hint a s = case a of
   NavUp _ -> "up"
   NavTop -> "first"
   NavBottom -> "last"
-  NavIn -> if in-edit s then "type" else "open"
+  NavIn -> "open"
   NavOut -> if in-edit s then "files" else "parent"
   FilesToggleHidden -> "hidden"
   GitStage -> "stage"
@@ -1365,19 +1391,22 @@ stale-git s = State { ..s, requested = filter (\k -> not (is-git-key k)) s.reque
 -- | The change a message makes to the base facts.
 change: Msg -> State -> State
 change msg s = case msg of
-  Resized w h -> State { ..s, width = w, height = h }
+  Resized w h -> edit (\b -> b) (State { ..s, width = w, height = h })
   DirRead path res -> State { ..s, listings = put path (to-listing res) s.listings }
   FileRead path res -> refresh-buffer path (State { ..s, files = put path (to-doc res) s.files })
-  FileWritten path res -> (case res of
+  FileWritten path text res -> (case res of
     Err why -> State { ..s, message = string/concat "not saved: " why }
-    Ok _ -> saved path s)
+    Ok _ -> saved path text s)
+  Committed text res -> (case res of
+    Err why -> stale-git (State { ..s, message = why })
+    Ok _ -> stale-git (State { ..s, notice = "committed", draft = if s.draft == text then "" else s.draft }))
   FileConflict path -> conflicted path s
   Settled -> s
-  Pasted t -> if typing s then run-action (TypeText t) s else State { ..s, message = "there is nowhere to paste" }
+  Pasted t -> if typing s then run-action (TypeText (string-normalize-newlines t)) s else State { ..s, message = "there is nowhere to paste" }
   GitStatusRead res -> State { ..s, git-status = Some (to-changes res) }
   GitDiffRead key res -> State { ..s, git-diffs = put key (to-lines res) s.git-diffs }
   GitDone res -> case res of
-    Ok what -> stale-git (State { ..s, notice = what })
+    Ok _ -> stale-git s
     Err why -> stale-git (State { ..s, message = why })
   Act a -> run-action a s
   Pressed k -> case key-action k s of
@@ -1439,21 +1468,20 @@ watching s =
         None -> []
   in append (wanted s) (filter (\e -> not (any (\w -> effect-key w == effect-key e) (wanted s))) open)
 
--- | A file was written: its buffer has no unsaved changes, though every
--- undo step now differs from the file; the browser's copy of it is the
--- buffer's text; and git's facts are out of date.
-saved: String -> State -> State
-saved path s = case find-row path s.buffers of
+-- | `text` was written to a file. Its buffer has no unsaved changes if
+-- that is still what it holds, though every undo step now differs from
+-- the file; the browser's copy is the text written; and git's facts are
+-- out of date.
+saved: String -> String -> State -> State
+saved path text s = case find-row path s.buffers of
   None -> s
   Some b ->
-    let text = buffer-text b
-        doc = Doc { text = text, lines = b.lines, crlf = b.crlf, final-newline = b.final-newline }
-        b2 = Buffer
-          { ..b, dirty = False, base = text, conflict = False
+    let b2 = Buffer
+          { ..b, dirty = not (buffer-text b == text), base = text, conflict = False
           , undo = map unsaved-snap b.undo, redo = map unsaved-snap b.redo
           }
     in stale-git (State
-      { ..s, buffers = put path b2 s.buffers, files = put path (Ok doc) s.files
+      { ..s, buffers = put path b2 s.buffers, files = put path (to-doc (Ok text)) s.files
       , notice = string/concat "saved " (basename (from-string path))
       })
 
@@ -1527,7 +1555,7 @@ open-file: String -> State -> State
 open-file p s =
   let shown-in = State { ..s, view = EditView, editing = Some p, filter = "", field = Some TextField } in
   case find-row p s.buffers of
-    Some _ -> shown-in
+    Some _ -> edit (\b -> b) shown-in
     None -> case find-row p s.files of
       Some (Ok d) -> State { ..shown-in, buffers = put p (buffer-of d) s.buffers }
       _ -> s
@@ -1567,10 +1595,10 @@ act a s = case a of
     let named = nth (cursor s) (row-keys s) in
     State { ..s, focus = named, row = cursor s, show-hidden = not s.show-hidden }
   GitStage -> case subject s of
-    OnChange c -> State { ..s, commands = append s.commands [StageChange s.cwd c.path] }
+    OnChange c -> State { ..s, commands = append s.commands [StageChange s.cwd c] }
     _ -> s
   GitUnstage -> case subject s of
-    OnChange c -> State { ..s, commands = append s.commands [UnstageChange s.cwd c.path] }
+    OnChange c -> State { ..s, commands = append s.commands [UnstageChange s.cwd c] }
     _ -> s
   GitCommit -> State { ..s, field = Some CommitField }
   FilterStart -> State { ..s, field = Some FilterField }
@@ -1598,7 +1626,9 @@ act a s = case a of
   ViewEdit -> State { ..s, view = EditView, filter = "", field = Some TextField }
   MenuContext -> open-menu ContextMenu s
   MenuAll -> open-menu AllMenu s
-  Cancel -> set-filter "" s
+  Cancel -> (case s.field of
+    Some f -> leave-field f s
+    None -> set-filter "" s)
   TypeText _ -> s
   EraseText -> s
   TextMove m extend -> edit (move-cursor m extend (saturating-sub s.height 5)) s
@@ -1646,9 +1676,18 @@ first-line t = case string-lines t of
   Cons l _ -> strip-cr l
   Nil -> ""
 
+-- | Leave a field. Leaving the filter clears it; leaving the commit
+-- message keeps the draft.
+leave-field: Field -> State -> State
+leave-field f s = case f of
+  FilterField -> set-filter "" (State { ..s, field = None })
+  CommitField -> State { ..s, field = None }
+  FindField -> State { ..s, field = Some TextField }
+  TextField -> edit moved (State { ..s, view = FilesView, field = None })
+
 -- | An action while a field is focused. Typing changes the field's text,
--- `nav.in` accepts it and `app.cancel` leaves it. Leaving the filter
--- clears it; leaving the commit message keeps the draft.
+-- `nav.in` accepts it and `app.cancel` leaves it. A commit message is
+-- kept until git has taken it, so a commit that fails loses nothing.
 act-field: Action -> Field -> State -> State
 act-field a f s = case a of
   TypeText t -> (case f of
@@ -1661,11 +1700,7 @@ act-field a f s = case a of
     CommitField -> State { ..s, draft = drop-last s.draft }
     FindField -> seek True (State { ..s, find = drop-last s.find })
     TextField -> edit erase-back s)
-  Cancel -> (case f of
-    FilterField -> set-filter "" (State { ..s, field = None })
-    CommitField -> State { ..s, field = None }
-    FindField -> State { ..s, field = Some TextField }
-    TextField -> edit moved (State { ..s, view = FilesView, field = None }))
+  Cancel -> leave-field f s
   NavIn -> (case f of
     TextField -> s
     FindField -> seek False s
@@ -1674,7 +1709,7 @@ act-field a f s = case a of
       if is-blank s.draft then State { ..s, message = "the commit message is empty" }
       else if not (any-staged s) then State { ..s, message = "nothing is staged" }
       else State
-        { ..s, field = None, draft = ""
+        { ..s, field = None
         , commands = append s.commands [CommitChanges s.cwd s.draft]
         })
   NavOut -> s
@@ -1683,6 +1718,20 @@ act-field a f s = case a of
   MenuContext -> open-menu ContextMenu s
   MenuAll -> open-menu AllMenu s
   _ -> run-closed a s
+
+-- | The action that will really run when an action is asked for. In a
+-- menu `nav.in` runs the chosen row, and in a commit message it commits.
+-- Whoever decides what a caller may do must decide on this action.
+effective: Action -> State -> Action
+effective a s = case a of
+  NavIn -> (case s.menu of
+    Some m -> (case nth m.cursor (menu-items m s) of
+      Some (picked, _) -> picked
+      None -> NavIn)
+    None -> (case s.field of
+      Some CommitField -> GitCommit
+      _ -> NavIn))
+  _ -> a
 
 set-menu-cursor: Nat -> Menu -> State -> State
 set-menu-cursor c m s =

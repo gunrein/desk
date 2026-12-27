@@ -36,7 +36,7 @@ import desk/core (
 clean-char: Char -> Char
 clean-char c =
   let n = char/code c in
-  if n < 32 || n == 127 then ' ' else c
+  if n < 32 || (n >= 127 && n < 160) then ' ' else c
 
 clean: String -> String
 clean t = string/pack (map clean-char (string/unpack t))
@@ -146,7 +146,7 @@ entry-rows w rows mark es =
   in take rows (drop off (entry-rows-from w 0 mark es))
 
 note: Nat -> String -> List String
-note w t = [fit w (dim (string/concat " " t))]
+note w t = [fit w (dim (string/concat " " (clean t)))]
 
 listing-rows: Nat -> Nat -> Bool -> Option String -> Listing -> List String
 listing-rows w rows show-hidden mark-name l = case l of
@@ -353,8 +353,8 @@ edit-pane w h s = case buffer s of
 -- commands are chords.
 typing-bar: Nat -> State -> String
 typing-bar w s =
-  if not (s.message == "") then fit w (string/concat-all [strong " EDIT ", " ", warn s.message])
-  else if not (s.notice == "") then fit w (string/concat-all [strong " EDIT ", " ", added s.notice])
+  if not (s.message == "") then fit w (string/concat-all [strong " EDIT ", " ", warn (clean s.message)])
+  else if not (s.notice == "") then fit w (string/concat-all [strong " EDIT ", " ", added (clean s.notice)])
   else
     fit w (string/concat-all
       [ strong " EDIT ", " ", key-colour "esc", " files  ", key-colour "^s", " save  "
@@ -365,7 +365,7 @@ typing-bar w s =
 -- | The bar while text to find is typed.
 find-bar: Nat -> State -> String
 find-bar w s =
-  let note-text = if s.message == "" then "" else warn (string/concat-all ["  ", s.message]) in
+  let note-text = if s.message == "" then "" else warn (string/concat-all ["  ", clean s.message]) in
   fit w (string/concat-all
     [ strong " FIND ", " ", clean s.find, "▏  ", key-colour "⏎", " next  ", key-colour "esc", " done"
     , note-text
@@ -442,8 +442,8 @@ hint-bar w s =
       typed = case s.field of
         Some FilterField -> string/concat-all [key-colour "filter: ", clean s.filter, "▏", dim "⏎ keep  esc clear "]
         _ -> if s.filter == "" then "" else string/concat-all [key-colour "filter: ", clean s.filter, dim " (esc clears) "]
-      lead = if not (s.message == "") then warn (string/concat-all [" ", s.message, " "])
-             else if not (s.notice == "") then string/concat (strong here) (added (string/concat-all [s.notice, " "]))
+      lead = if not (s.message == "") then warn (string/concat-all [" ", clean s.message, " "])
+             else if not (s.notice == "") then string/concat (strong here) (added (string/concat-all [clean s.notice, " "]))
              else string/concat (strong here) typed
       items = string/join (concat-map (bar-item s) local) "  "
       one = string/concat-all [lead, " ", items, right]
@@ -486,7 +486,7 @@ commit-lines w s =
   let staged = length-nat (filter (\c -> c.staged) (case s.git-status of
         Some (Ok cs) -> cs
         _ -> Nil))
-      note-text = if s.message == "" then "" else warn (string/concat-all ["  ", s.message])
+      note-text = if s.message == "" then "" else warn (string/concat-all ["  ", clean s.message])
   in [ fit w (string/concat-all [strong " COMMIT ", " ", key-colour "message: ", clean s.draft, "▏"])
      , fit w (string/concat-all
          [ " ", string/from-nat staged, " staged  ", key-colour "⏎", " commit  ", key-colour "esc"
@@ -504,12 +504,12 @@ menu-lines w max-rows m s =
       heading = case m.kind of
         ContextMenu -> string/concat "MENU › " (subject-label s)
         AllMenu -> "ALL ACTIONS"
-      filter-text = if m.filter == "" then dim "type to filter" else string/concat "filter: " m.filter
+      filter-text = if m.filter == "" then dim "type to filter" else string/concat "filter: " (clean m.filter)
       top = fit w (string/concat-all [strong (string/concat-all [" ", heading, " "]), "  ", filter-text])
       body = case items of
         Nil -> [fit w (dim "   no action matches")]
         _ -> take rows (drop off (menu-rows-from w 0 m.cursor items))
-      note-text = if s.message == "" then "" else warn (string/concat-all ["  ", s.message])
+      note-text = if s.message == "" then "" else warn (string/concat-all ["  ", clean s.message])
       foot = fit w (string/concat-all
         [ " ", key-colour "↑↓", " move  ", key-colour "⏎", " run  ", key-colour "esc", " close"
         , note-text

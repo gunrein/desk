@@ -1,0 +1,218 @@
+-- | desk/effects: perform the effects the core requests.
+--
+-- Each effect goes through the gate, and its result is a message for the
+-- core. Nothing here needs a terminal, except that a copy is sent to it.
+
+import algebra/arithmetic
+import data/bool
+import data/list
+import data/machine (checked-u64-to-i64)
+import data/nat
+import data/nat as nat
+import data/option hiding (map)
+import data/path (from-string)
+import data/result hiding (from, map)
+import data/string as string
+import effect/fs (IsDirectory, IsFile, file-meta-kind, file-meta-size)
+import effect/fs as fs
+import effect/process as process
+import relation/eq
+import relation/ord
+import text/base64 as base64
+import terminal-ui/term (write-str)
+import desk/core (
+  Change, CommitChanges, Committed, DirRead, Effect, Entry, FileConflict, FileRead, FileWritten, GitDiff,
+  GitDiffRead, GitDone, GitStatus, GitStatusRead, Msg, ReadDir, ReadFile, SetClipboard, Settled,
+  StageChange, UnstageChange, WriteFile, change-key, change-paths, failure-line, join-path
+)
+import desk/gate (Allow, Deny, Principal, judge)
+
+preview-limit: Nat
+preview-limit = 262144
+
+u64-to-nat: U64 -> Nat
+u64-to-nat w = case checked-u64-to-i64 w of
+  Some i -> if 0 <= i then nat/from-i64 i else 0
+  None -> 0
+
+fs-error: fs/Error -> String
+fs-error e = case e of
+  fs/NotFound -> "not found"
+  fs/PermissionDenied -> "permission denied"
+  fs/AlreadyExists -> "already exists"
+  fs/NotADirectory -> "not a directory"
+  fs/IsADirectory -> "is a directory"
+  fs/InvalidName -> "invalid path"
+  fs/IoError -> "the disk reported an error"
+
+stat-entries: String -> List String -> [IO] List Entry
+stat-entries dir names = case names of
+  Nil -> Nil
+  Cons n rest -> do
+    info <- fs/metadata (from-string (join-path dir n))
+    let e = case info of
+          Err _ -> Entry { name = n, is-dir = False, size = 0 }
+          Ok m ->
+            let is-d = case file-meta-kind m of
+                  IsDirectory -> True
+                  _ -> False
+            in Entry { name = n, is-dir = is-d, size = u64-to-nat (file-meta-size m) }
+    others <- stat-entries dir rest
+    Cons e others
+
+read-dir: String -> [IO] Result String (List Entry)
+read-dir dir = case fs/list (from-string dir) of
+  Err e -> Err (fs-error e)
+  Ok names -> do
+    es <- stat-entries dir names
+    Ok es
+
+-- | Read a file as text. Only an ordinary file is opened: opening a
+-- named pipe would wait, perhaps for ever, for something to write to it.
+read-preview: String -> [IO] Result String String
+read-preview path = case fs/metadata (from-string path) of
+  Err e -> Err (fs-error e)
+  Ok m ->
+    let size = u64-to-nat (file-meta-size m)
+        is-file = case file-meta-kind m of
+          IsFile -> True
+          _ -> False
+    in
+    if not is-file then Err "not an ordinary file"
+    else if size > preview-limit then
+      Err (string/concat-all ["too large to preview (", string/from-nat size, " bytes)"])
+    else case fs/read (from-string path) of
+      Err e -> Err (fs-error e)
+      Ok bytes -> case string/from-bytes bytes of
+        Some text -> Ok text
+        None -> Err "not text"
+
+-- | Run a program and return its exit status and what it printed. This
+-- is the only place desk starts a process. The program is started by a
+-- shell script given here, because the program would otherwise inherit
+-- desk's standard error and write over the screen. The arguments are
+-- passed to the script as they are; the shell does not interpret them.
+run-script: String -> String -> List String -> [IO] Result String (U64, Bytes)
+run-script script program args =
+  case process/run (process/command (from-string "/bin/sh") (append ["-c", script, program] args)) "" of
+    Err _ -> Err (string/concat program " could not be started")
+    Ok done -> Ok done
+
+-- | Run a program and return all it printed, errors included. When it
+-- fails, the reason is the line of its output that says why.
+run-program: String -> List String -> [IO] Result String String
+run-program program args = case run-script "exec \"$0\" \"$@\" 2>&1" program args of
+  Err why -> Err why
+  Ok (status, out) ->
+    if status == 0 then
+      case string/from-bytes out of
+        Some text -> Ok text
+        None -> Err "not text"
+    else
+      let code = string/concat-all [program, " failed with status ", string/from-nat (u64-to-nat status)]
+          reason = case string/from-bytes out of
+            Some text -> failure-line text
+            None -> None
+      in case reason of
+        Some why -> Err (string/concat-all [code, ": ", why])
+        None -> Err code
+
+-- | Run a program for what it prints on standard output alone. If it
+-- fails it is run again to learn why, so it must change nothing.
+query-program: String -> List String -> [IO] Result String String
+query-program program args = case run-script "exec \"$0\" \"$@\" 2>/dev/null" program args of
+  Err why -> Err why
+  Ok (status, out) ->
+    if status == 0 then
+      case string/from-bytes out of
+        Some text -> Ok text
+        None -> Err "not text"
+    else run-program program args
+
+git-args: String -> List String -> List String
+git-args dir args = append ["-C", dir, "-c", "core.quotePath=false"] args
+
+-- | Change the repository with git.
+git: String -> List String -> [IO] Result String String
+git dir args = run-program "git" (git-args dir args)
+
+-- | Ask git something. It takes no optional locks: these commands are
+-- repeated every two seconds and must not get in the way of another git.
+ask-git: String -> List String -> [IO] Result String String
+ask-git dir args = query-program "git" (Cons "--no-optional-locks" (git-args dir args))
+
+-- | A path as git gave it in the status: relative to the top of the
+-- repository, and taken literally.
+from-top: String -> String
+from-top path = string/concat ":(top,literal)" path
+
+-- | The arguments that name every path of a change.
+paths-of: Change -> List String
+paths-of c = Cons "--" (map from-top (change-paths c))
+
+-- | Forget what a command printed; only whether it worked matters.
+done: Result String String -> Result String Unit
+done res = case res of
+  Ok _ -> Ok ()
+  Err why -> Err why
+
+-- | What to tell the core when the gate denies an effect.
+denied: String -> Effect -> Msg
+denied why e = case e of
+  ReadDir p -> DirRead p (Err why)
+  ReadFile p -> FileRead p (Err why)
+  GitStatus _ -> GitStatusRead (Err why)
+  GitDiff _ c -> GitDiffRead (change-key c) (Err why)
+  StageChange _ _ -> GitDone (Err why)
+  UnstageChange _ _ -> GitDone (Err why)
+  CommitChanges _ text -> Committed text (Err why)
+  WriteFile p text _ -> FileWritten p text (Err why)
+  SetClipboard _ -> Settled
+
+-- | Whether a file holds the text expected. `None` expects nothing.
+holds: String -> Option String -> [IO] Bool
+holds p expected = case expected of
+  None -> True
+  Some base -> case fs/read (from-string p) of
+    Err _ -> False
+    Ok bytes -> case string/from-bytes bytes of
+      Some now -> now == base
+      None -> False
+
+write-file: String -> String -> [IO] Msg
+write-file p text = case fs/write (from-string p) (string/to-bytes text) of
+  Ok _ -> FileWritten p text (Ok ())
+  Err e -> FileWritten p text (Err (fs-error e))
+
+-- | Perform one effect, if the gate allows it, and report the result.
+perform: Principal -> Effect -> [IO] Msg
+perform who e = case judge who e of
+  Deny why -> denied why e
+  Allow -> case e of
+    ReadDir p -> do
+      res <- read-dir p
+      DirRead p res
+    ReadFile p -> do
+      res <- read-preview p
+      FileRead p res
+    GitStatus dir -> do
+      res <- ask-git dir ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+      GitStatusRead res
+    GitDiff dir c -> do
+      res <- ask-git dir (append (if c.staged then ["diff", "--no-color", "--cached"] else ["diff", "--no-color"]) (paths-of c))
+      GitDiffRead (change-key c) res
+    StageChange dir c -> do
+      res <- git dir (Cons "add" (paths-of c))
+      GitDone (done res)
+    UnstageChange dir c -> do
+      res <- git dir (append ["restore", "--staged"] (paths-of c))
+      GitDone (done res)
+    CommitChanges dir message -> do
+      res <- git dir ["commit", "--quiet", "-m", message]
+      Committed message (done res)
+    SetClipboard text -> do
+      _ <- write-str (string/concat-all ["\u{1b}]52;c;", base64/encode (string/to-bytes text), "\u{7}"])
+      Settled
+    WriteFile p text expected -> do
+      same <- holds p expected
+      if same then write-file p text else FileConflict p

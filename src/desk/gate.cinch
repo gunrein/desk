@@ -3,7 +3,12 @@
 -- Every effect the core requests passes through `judge` before the shell
 -- performs it, and every action an outside caller asks for passes through
 -- `permits`. The policy is short: anyone may read; only the person at the
--- keyboard may change a file or the repository, or quit.
+-- keyboard may change text, a file or the repository, use the clipboard,
+-- or quit.
+--
+-- Both are needed. Quitting, and changing text that is not saved, change
+-- only the state, so no effect reaches `judge`. `permits` must be given
+-- the action that will really run: see `effective` in `desk/core`.
 
 import data/bool
 import data/string as string
@@ -43,7 +48,7 @@ judge who e = case e of
   ReadDir _ -> Allow
   ReadFile _ -> Allow
   GitStatus _ -> Allow
-  GitDiff _ _ _ -> Allow
+  GitDiff _ _ -> Allow
   StageChange _ _ -> writes who
   UnstageChange _ _ -> writes who
   CommitChanges _ _ -> writes who

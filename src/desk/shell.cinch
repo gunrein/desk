@@ -1,0 +1,119 @@
+-- | desk/shell: the core state joined to the world, one message at a time.
+--
+-- A message is a transaction. `transact` gives it to the core, performs
+-- every effect it leads to, and gives the results back, all before the
+-- next message is looked at. So no key can fall between a save and its
+-- result, or act on a state that an effect is about to change.
+
+import algebra/arithmetic
+import data/bool
+import data/list
+import data/nat
+import data/option hiding (map)
+import data/string as string
+import relation/eq
+import relation/ord
+import desk/core (Effect, Msg, State, start, step, watching)
+import desk/effects (perform)
+import desk/gate (Keyboard, Outside, Principal)
+import desk/remote (respond)
+import desk/socket as socket
+
+-- | The core state; the effects it has requested that are not yet
+-- performed, each with who caused it; and the outside callers being
+-- served.
+data Shell = {
+  state: State,
+  pending: List (Principal, Effect),
+  callers: List socket/Caller,
+  polled-at: Nat,
+}
+
+-- | How often, in milliseconds, the reads behind the screen are repeated
+-- so that it follows changes made outside desk.
+poll-ms: Nat
+poll-ms = 2000
+
+-- | How long, in milliseconds, an outside caller may keep desk waiting
+-- before it is dropped.
+patience-ms: Nat
+patience-ms = 5000
+
+caused-by: Principal -> List Effect -> List (Principal, Effect)
+caused-by who fx = map (\e -> (who, e)) fx
+
+-- | The shell for a directory. `trouble` is shown at the start; it is
+-- empty when there is none.
+first-shell: String -> String -> Shell
+first-shell dir trouble = case start dir of
+  (s0, fx) -> Shell
+    { state = State { ..s0, message = trouble }, pending = caused-by Keyboard fx, callers = [], polled-at = 0 }
+
+apply: Principal -> Msg -> Shell -> Shell
+apply who msg sh = case step msg sh.state of
+  (s2, fx) -> Shell { ..sh, state = s2, pending = append sh.pending (caused-by who fx) }
+
+-- | Perform pending effects until none are left. Results can request
+-- more effects; `fuel` bounds the rounds, and what is left then stays
+-- pending for the next call.
+#[diverges]
+settle-within: Nat -> Shell -> [IO] Shell
+settle-within fuel sh = case sh.pending of
+  Nil -> sh
+  Cons (who, e) rest ->
+    if fuel == 0 then sh
+    else do
+      msg <- perform who e
+      settle-within (saturating-sub fuel 1) (apply who msg (Shell { ..sh, pending = rest }))
+
+settle: Shell -> [IO] Shell
+settle sh = settle-within 1000 sh
+
+-- | Take one message through to the end of everything it causes.
+transact: Principal -> Msg -> Shell -> [IO] Shell
+transact who msg sh = settle (apply who msg sh)
+
+-- | From time to time, repeat the reads behind the screen.
+poll: Nat -> Shell -> Shell
+poll now sh =
+  if now < sh.polled-at + poll-ms then sh
+  else Shell { ..sh, polled-at = now, pending = append sh.pending (caused-by Keyboard (watching sh.state)) }
+
+-- ------------------------------------------------------------------
+-- Outside callers
+-- ------------------------------------------------------------------
+
+-- | Answer a request, which is a transaction like any other message.
+answer: String -> Shell -> [IO] (Shell, String)
+answer line sh = case respond line sh.state of
+  (s2, fx, reply) -> do
+    sh2 <- settle (Shell { ..sh, state = s2, pending = append sh.pending (caused-by Outside fx) })
+    (sh2, string/concat reply "\n")
+
+-- | Go as far with each caller as is possible without waiting. The flag
+-- says whether any request was answered.
+#[diverges]
+attend: Nat -> List socket/Caller -> Bool -> Shell -> [IO] (Shell, Bool)
+attend now callers answered sh = case callers of
+  Nil -> (sh, answered)
+  Cons c rest -> do
+    next <- socket/advance now patience-ms c
+    case next of
+      socket/Waiting c2 -> attend now rest answered (Shell { ..sh, callers = append sh.callers [c2] })
+      socket/Finished -> attend now rest answered sh
+      socket/Asked c2 line -> do
+        done <- answer line sh
+        case done of
+          (sh2, reply) -> attend now (Cons (socket/replying now reply c2) rest) True sh2
+
+-- | Serve outside callers: take in one that is waiting, then attend to
+-- all of them. Never waits for a caller.
+serve: Nat -> Option I64 -> Shell -> [IO] (Shell, Bool)
+serve now listener sh = case listener of
+  None -> (sh, False)
+  Some fd -> do
+    came <- socket/accept-one now fd
+    let callers = case came of
+          Some c -> append sh.callers [c]
+          None -> sh.callers
+    attend now callers False (Shell { ..sh, callers = [] })

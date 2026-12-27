@@ -20,7 +20,9 @@ Built and working:
 - The git view (`2`; `1` returns to the files): the staged and unstaged
   changes on the left, and the diff of the selected change on the right.
   `s` stages the selected path, `u` unstages it, and `c` opens a one-line
-  commit message; `enter` commits the staged changes.
+  commit message; `enter` commits the staged changes. The message is kept
+  until git has taken it, so a commit that a hook refuses loses nothing.
+  A rename is one row, and is staged and unstaged as a whole.
 - The editor (`l` or `enter` on a file; `3` returns to the open file). A
   file is always being typed in: there is no second state. Its commands
   are chords, and Command works in place of Control:
@@ -53,22 +55,35 @@ Built and working:
 - The hint bar, the "what can I do here?" menu (`space`) and the list of
   all actions (`?`). Both are computed from the action table. An action
   that cannot run is shown with its reason.
+- Each message is a transaction (`src/desk/shell.cinch`): a key, a paste
+  or an outside request is taken through to the end of everything it
+  causes, effects and their results included, before the next is looked
+  at. The result of a save carries the text that was written, and only
+  that text counts as saved.
 - The socket and the outside commands (`src/desk/socket.cinch`,
-  `src/desk/remote.cinch`):
+  `src/desk/remote.cinch`). A caller that is slow or silent does not hold
+  up `desk`; it is dropped after five seconds without progress.
   - `desk do NAME [count=N]` performs an action and prints `{"ok":true}` or
-    the reason it was refused. The exit status is 0 or 1.
+    the reason it was refused.
   - `desk inspect` prints the state as JSON: directory, selection, cursor.
   - `desk actions` prints every action as JSON, with its keys, and whether
     it can run now and why not.
+  - The exit status is 0, 1 if the request was refused, or 2 if no `desk`
+    answered. That last error goes to standard error.
 - The effect gate (`src/desk/gate.cinch`). Each effect is checked against
   who caused it. Anyone may read. An outside caller may not edit text,
-  discard a file's changes or use the clipboard. Only the keyboard may change the
-  repository (stage, unstage, commit) or quit `desk`; an outside caller is refused
-  with the reason. These rules are placeholders to show the mechanism.
-- One place that starts a process: `run-program` in `src/main.cinch`. Git
-  is the only program it runs.
-- 178 tests of the core, the view and the request handler
-  (`src/test.cinch`).
+  discard a file's changes or use the clipboard. Only the keyboard may
+  save a file, change the repository (stage, unstage, commit) or quit
+  `desk`; an outside caller is refused with the reason. The rule is applied
+  to what a request will really do, so a menu is no way round it. These
+  rules are placeholders to show the mechanism.
+- One place that starts a process: `run-script` in
+  `src/desk/effects.cinch`. Git is the only program it runs, through
+  `/bin/sh` so that git's errors are captured and do not reach the screen.
+- 197 tests of the core, the view and the request handler
+  (`src/test.cinch`), and 24 of the shell with real files, a real git
+  repository and a real socket (`src/test-shell.cinch`). The event loop
+  and the terminal have no tests.
 
 Limits of the editor:
 
@@ -83,8 +98,8 @@ Limits of the editor:
 - Undo keeps the last 500 steps of each open file and is lost when the
   file is closed.
 - `tab` types two spaces.
-- A file opens only if the preview could read it: text in UTF-8, up to
-  256 KB.
+- A file opens only if the preview could read it: an ordinary file of
+  text in UTF-8, up to 256 KB.
 - Before a save, the file on disk is compared with the text that was read
   or last written. If it differs, or the file is gone, nothing is written
   and the bar says so; saving again overwrites it. `desk` cannot show the
@@ -113,13 +128,13 @@ Limits of the git view:
 - An untracked file has no diff until it is staged.
 - Unstaging uses `git restore --staged`, which fails in a repository with
   no commit.
-- A failure shows git's exit status, not its message, because the standard
-  library's `process/run` captures standard output only.
+- A failure shows git's exit status and one line of what it said: git's
+  own error, or else the last line. The rest is not shown.
+- `desk` waits for git, so a slow commit hook holds up the screen.
 - Reading again every two seconds runs `git status` and `git diff` that
   often while the git view is shown, which may be slow in a very large
-  repository.
-- A path that git quotes with escapes (a quote or a newline in the name)
-  is shown as git wrote it and cannot be staged.
+  repository. They take no optional locks, so they do not get in the way
+  of another git.
 - Checked on screen with keys sent by Rex, against a scratch repository.
 
 Limits of the socket:
@@ -128,7 +143,9 @@ Limits of the socket:
   once per pass of the event loop, because the standard library's `accept`
   blocks.
 - One socket per user: `desk.sock` in `$TMPDIR`, or the path in `DESK_SOCKET`.
-  The most recently started `desk` owns it. Choosing among several running
+  The most recently started `desk` owns it, and an older one leaves it
+  alone when it quits. A file at that path that is not a socket is not
+  replaced; `desk` then says that outside commands are off. Choosing among several running
   instances by project directory is not built.
 - `desk actions` reports whether an action's precondition holds, not whether
   the caller is permitted to perform it.
@@ -168,7 +185,7 @@ Then, in this repository:
 ```sh
 ./build.sh          # build bin/desk
 ./build.sh check    # type-check only
-./build.sh test     # build and run the tests
+./build.sh test     # build and run both sets of tests
 bin/desk [DIRECTORY]  # run; needs a terminal
 ```
 
@@ -323,7 +340,8 @@ What was learned while building:
   and text-area widgets, and a test harness that needs no terminal. Its
   application model is state, message, update and view, which fits the pure
   core. `desk` uses it for the terminal layer, with its own event loop in
-  `src/main.cinch` so that the shell can perform the core's effects.
+  `src/main.cinch` so that `src/desk/shell.cinch` can perform the core's
+  effects.
 - Bind libc through the foreign function interface only where the standard
   library and `terminal-ui` leave a gap.
 - Reach git by running the `git` command and parsing its output, not by
@@ -436,7 +454,7 @@ To work out before building:
   the one instance whose project contains the current directory.
 - **Command chords through Rex**: Rex keeps many Command chords for
   itself. `rex/desk-keys.lua` binds those chords in Rex to custom actions:
-  in a pane running `desk` the action sends the chord on to `desk`, and in
+  in a pane whose foreground program is `desk` the action sends the chord on to `desk`, and in
   any other pane it performs Rex's default action for the key. It lives
   in Rex's configuration (`~/.config/rex/init.lua` loads it with
   `dofile`), so `desk` gains no dependency on Rex.

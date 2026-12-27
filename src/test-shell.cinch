@@ -1,0 +1,299 @@
+-- | Tests for the shell: effects on real files and a real git repository,
+-- and the socket. They need no terminal.
+--
+-- Run with `./build.sh test`, which gives a new empty directory as the
+-- argument. The exit status is the number of failures.
+
+import algebra/arithmetic
+import data/bool
+import data/bytes as bytes
+import data/list
+import data/nat
+import data/option hiding (map)
+import data/path (from-string)
+import data/result hiding (from, map)
+import data/string as string
+import effect/fs as fs
+import effect/process as process
+import relation/eq
+import relation/ord
+import desk/core (
+  Act, Change, CommitChanges, Committed, Effect, FileRead, GitDiff, GitDiffRead, GitDone, GitStatus,
+  GitStatusRead, Msg, NavDown, NavIn, Pressed, ReadFile, StageChange, State, UnstageChange, ViewGit,
+  WriteFile, FileWritten, buffer, changes, join-path, parse-status
+)
+import desk/effects (perform, query-program, run-program)
+import desk/gate (Keyboard, Outside)
+import desk/shell (Shell, first-shell, serve, settle, transact)
+import desk/socket as socket
+
+-- ------------------------------------------------------------------
+-- Helpers
+-- ------------------------------------------------------------------
+
+-- | Run a shell script in a directory. Tests use it to set the scene.
+sh: String -> String -> [IO] Result String String
+sh dir script = run-program "/bin/sh" ["-c", string/concat-all ["cd \"$1\" && ", script], "sh", dir]
+
+worked: forall a. Result String a -> Bool
+worked res = case res of
+  Ok _ -> True
+  Err _ -> False
+
+contents: String -> [IO] String
+contents path = case fs/read (from-string path) of
+  Err _ -> "(unreadable)"
+  Ok b -> case string/from-bytes b of
+    Some t -> t
+    None -> "(not text)"
+
+-- | Take each message in turn through to its end.
+transact-all: List Msg -> Shell -> [IO] Shell
+transact-all msgs s = case msgs of
+  Nil -> s
+  Cons m rest -> do
+    s2 <- transact Keyboard m s
+    transact-all rest s2
+
+press: List String -> List Msg
+press ks = map (\k -> Pressed k) ks
+
+is-modified: Shell -> Bool
+is-modified s = case buffer s.state of
+  Some b -> b.dirty
+  None -> False
+
+-- | The rows of the git view for a repository.
+status-of: String -> [IO] List Change
+status-of dir = do
+  m <- perform Keyboard (GitStatus dir)
+  case m of
+    GitStatusRead (Ok text) -> parse-status text
+    _ -> []
+
+row: Change -> (String, Bool, String)
+row c = (c.path, c.staged, c.code)
+
+-- | Perform an effect on every change given.
+each: (Change -> Effect) -> List Change -> [IO] Unit
+each f cs = case cs of
+  Nil -> ()
+  Cons c rest -> do
+    _ <- perform Keyboard (f c)
+    each f rest
+
+-- | Serve the listener's callers a number of times.
+serve-times: Nat -> Nat -> I64 -> Shell -> [IO] Shell
+serve-times n now fd s =
+  if n == 0 then s
+  else do
+    served <- serve now (Some fd) s
+    case served of
+      (s2, _) -> serve-times (saturating-sub n 1) now fd s2
+
+connect: String -> [IO] I64
+connect path = case socket/address path of
+  None -> -1
+  Some sa -> case socket/connect-to sa of
+    Some fd -> fd
+    None -> -1
+
+-- | Read a long reply piece by piece, serving in between, until desk has
+-- sent all of it. The size of a piece is odd, so that some end inside a
+-- character of two bytes.
+#[diverges]
+trade: I64 -> I64 -> Bytes -> Shell -> [IO] (Shell, Bytes)
+trade listener fd acc s = case s.callers of
+  Nil -> (s, acc)
+  _ -> case socket/read-chunk fd 1001 of
+    socket/Got b -> do
+      s2 <- serve-times 1 6000 listener s
+      trade listener fd (socket/join acc b) s2
+    _ -> (s, acc)
+
+received: I64 -> [IO] String
+received fd = do
+  b <- socket/read-all fd (bytes/new 0)
+  _ <- socket/close fd
+  case string/from-bytes b of
+    Some t -> t
+    None -> "(not text)"
+
+-- ------------------------------------------------------------------
+-- Files
+-- ------------------------------------------------------------------
+
+file-tests: String -> [IO] List (String, Bool)
+file-tests top = do
+  made <- sh top "mkdir files && printf 'one\\ntwo\\n' > files/a.txt && mkfifo files/pipe"
+  let dir = join-path top "files"
+  let path = join-path dir "a.txt"
+  s0 <- settle (first-shell dir "")
+  s1 <- transact-all (Cons (Act NavIn) (press ["x", "ctrl+s", "y"])) s0
+  after-first <- contents path
+  s2 <- transact-all (press ["ctrl+s", "z", "ctrl+s"]) s1
+  after-more <- contents path
+  _ <- ignore (fs/write (from-string path) (string/to-bytes "theirs\n"))
+  s3 <- transact-all (press ["w", "ctrl+s"]) s2
+  after-conflict <- contents path
+  s4 <- transact-all (press ["ctrl+s"]) s3
+  after-overwrite <- contents path
+  outside <- perform Outside (WriteFile path "outside" None)
+  after-outside <- contents path
+  pipe <- perform Keyboard (ReadFile (join-path dir "pipe"))
+  [ ("the files for the tests were made", worked made)
+    , ("a save writes the text, and a key straight after it stays unsaved",
+        after-first == "xone\ntwo\n" && is-modified s1)
+    , ("saves in quick succession do not take each other for a change on disk",
+        after-more == "xyzone\ntwo\n" && not (is-modified s2) && s2.state.message == "")
+    , ("a save does not overwrite a change made by another program",
+        after-conflict == "theirs\n" && is-modified s3)
+    , ("saving again overwrites it", after-overwrite == "xyzwone\ntwo\n" && not (is-modified s4))
+    , ("the gate stops a write an outside caller caused", after-outside == after-overwrite && (case outside of
+        FileWritten _ _ (Err _) -> True
+        _ -> False))
+    , ("a named pipe is refused, not waited for", (case pipe of
+        FileRead _ (Err why) -> why == "not an ordinary file"
+        _ -> False))
+    ]
+
+-- ------------------------------------------------------------------
+-- Git
+-- ------------------------------------------------------------------
+
+git-tests: String -> [IO] List (String, Bool)
+git-tests top = do
+  made <- sh top (string/concat-all
+    [ "mkdir repo && cd repo && git init -q . && git config user.name t && git config user.email t@example.invalid"
+    , " && git config commit.gpgsign false && git config core.hooksPath .git/hooks"
+    , " && printf '1\\n2\\n3\\n4\\n' > old.txt && printf 'a\\n' > 'a -> b' && git add . && git commit -q -m first"
+    , " && git mv old.txt new.txt && printf 'b\\n' > 'a -> b'" ])
+  let dir = join-path top "repo"
+  before <- status-of dir
+  diff <- (case before of
+    Cons c _ -> perform Keyboard (GitDiff dir c)
+    Nil -> GitDone (Err "no changes"))
+  _ <- each (\c -> UnstageChange dir c) (filter (\c -> c.staged) before)
+  unstaged <- status-of dir
+  _ <- each (\c -> StageChange dir c) unstaged
+  staged <- status-of dir
+  hook <- sh dir "printf '#!/bin/sh\\necho checking\\necho lint failed >&2\\nexit 1\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit"
+  s0 <- settle (first-shell dir "")
+  s1 <- transact-all (Cons (Act ViewGit) (press ["c", "h", "i", "enter"])) s0
+  _ <- ignore (sh dir "rm .git/hooks/pre-commit")
+  denied <- perform Outside (CommitChanges dir "no")
+  s2 <- transact-all (press ["c", "enter"]) s1
+  subject <- sh dir "git log -1 --format=%s"
+  noisy <- query-program "/bin/sh" ["-c", "echo warning >&2; echo answer"]
+  nowhere <- perform Keyboard (GitStatus "/")
+  [ ("the repository for the tests was made", worked made && worked hook)
+    , ("git's status is read, with a rename and an arrow in a name",
+        map row before == [("new.txt", True, "R"), ("a -> b", False, "M")])
+    , ("the diff of a rename shows a rename, not a new file", (case diff of
+        GitDiffRead _ (Ok text) -> string/has-substring "rename from old.txt" text
+        _ -> False))
+    , ("unstaging a rename leaves nothing staged",
+        length-nat unstaged == 3 && not (any (\c -> c.staged) unstaged))
+    , ("staging every row stages everything", all (\c -> c.staged) staged && length-nat staged == 2)
+    , ("a commit a hook refuses keeps the message and shows what the hook said",
+        s1.state.draft == "hi" && string/has-suffix ": lint failed" s1.state.message)
+    , ("the gate stops a commit an outside caller caused", (case denied of
+        Committed _ (Err _) -> True
+        _ -> False))
+    , ("the kept message can then be committed",
+        subject == Ok "hi\n" && s2.state.draft == "" && s2.state.notice == "committed" && length-nat (changes s2.state) == 0)
+    , ("warnings are not mixed into an answer", noisy == Ok "answer\n")
+    , ("a failed question gives git's reason", (case nowhere of
+        GitStatusRead (Err why) -> string/has-substring "not a git repository" why
+        _ -> False))
+    ]
+
+-- ------------------------------------------------------------------
+-- The socket
+-- ------------------------------------------------------------------
+
+socket-tests: String -> [IO] List (String, Bool)
+socket-tests top = do
+  let path = join-path top "s"
+  let plain = join-path top "plain"
+  let long-name = string/repeat 6000 "é"
+  s0 <- settle (first-shell (join-path top "files") "")
+  _ <- ignore (fs/write (from-string plain) (string/to-bytes "keep"))
+  refused <- socket/listen-at plain
+  kept <- contents plain
+  first <- socket/listen-at path
+  case first of
+    None -> [("a socket can be opened", False)]
+    Some fd -> do
+      silent <- connect path
+      asking <- connect path
+      _ <- socket/write-text asking "do nav."
+      s1 <- serve-times 3 0 fd s0
+      _ <- socket/write-text asking "down\n"
+      s2 <- serve-times 1 0 fd s1
+      answer <- received asking
+      s3 <- serve-times 1 6000 fd s2
+      dropped <- received silent
+      long <- connect path
+      _ <- socket/write-text long "inspect\n"
+      s4 <- serve-times 1 6000 fd (Shell { ..s3, state = State { ..s3.state, draft = long-name } })
+      traded <- trade fd long (bytes/new 0) s4
+      let s5 = case traded of (s, _) -> s
+      rest <- (case traded of (_, b) -> socket/read-all long b)
+      _ <- socket/close long
+      second <- socket/listen-at path
+      _ <- socket/stop-listening fd path
+      still <- connect path
+      _ <- socket/close still
+      _ <- (case second of
+        Some fd2 -> socket/stop-listening fd2 path
+        None -> ())
+      gone <- fs/metadata (from-string path)
+      [ ("a file that is not a socket is not replaced", kept == "keep" && (case refused of
+            None -> True
+            Some _ -> False))
+        , ("a silent caller does not hold up desk or another caller",
+            answer == "{\"ok\":true}\n" && length-nat s2.callers == 1)
+        , ("a request that arrives in pieces waits for its newline", length-nat s1.callers == 2)
+        , ("a caller that stays silent is dropped", length-nat s3.callers == 0 && dropped == "")
+        , ("a long reply arrives whole, also when a piece ends inside a character",
+            length-nat s5.callers == 0 && (case string/from-bytes rest of
+              Some text -> string/has-substring long-name text && string/has-suffix "}\n" text
+              None -> False))
+        , ("a desk that stops leaves the socket of a newer one", still >= 0)
+        , ("the last desk removes its socket", (case gone of
+            Err _ -> True
+            Ok _ -> False))
+        ]
+
+-- ------------------------------------------------------------------
+-- Main
+-- ------------------------------------------------------------------
+
+failures: List (String, Bool) -> List String
+failures cs = case cs of
+  Nil -> Nil
+  Cons (label, ok) rest -> if ok then failures rest else Cons label (failures rest)
+
+main: [IO] Int
+main = do
+  given <- process/args
+  case given of
+    Ok (Cons top _) -> do
+      a <- file-tests top
+      b <- git-tests top
+      c <- socket-tests top
+      let cases = append a (append b c)
+      let failed = failures cases
+      let total = string/from-nat (length-nat cases)
+      let report = case failed of
+            Nil -> string/concat-all ["ok: ", total, " shell tests passed\n"]
+            _ -> string/concat-all
+              [ string/concat-all (map (\f -> string/concat-all ["FAILED: ", f, "\n"]) failed)
+              , string/from-nat (length-nat failed), " of ", total, " shell tests failed\n"
+              ]
+      _ <- ioWrite (string/to-bytes report)
+      length failed
+    _ -> do
+      _ <- ioWrite (string/to-bytes "usage: desk-test-shell EMPTY-DIRECTORY\n")
+      2

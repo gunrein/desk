@@ -40,11 +40,13 @@
 
 local terminal = "com.superlogical.terminal"
 
--- Whether the pane the key is going to is running desk.
+-- Whether the pane the key is going to is running desk. This asks for
+-- the program in the foreground, not the pane's title: a shell in a
+-- directory named desk can have that title too.
 local function in_desk(ctx)
-  local ok, res = pcall(rex.block.call, terminal, "title", { block_id = ctx.block_id })
+  local ok, res = pcall(rex.block.call, terminal, "process", { block_id = ctx.block_id })
   if not ok or type(res) ~= "table" then return false end
-  return (res.owner and res.owner.name == "desk") or res.title == "desk"
+  return type(res.foreground) == "table" and res.foreground.name == "desk"
 end
 
 -- key, a name for its action, Rex's default action for the key, and

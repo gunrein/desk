@@ -1,18 +1,21 @@
 -- | desk/socket: a Unix stream socket through libc. macOS only.
 --
 -- The standard library's sockets block in `accept`. The event loop has one
--- thread, so the listener here is non-blocking: `accept-one` returns at
--- once when no caller is waiting.
+-- thread, so the listener here and its callers are non-blocking: a caller
+-- that is slow, or says nothing, is come back to later.
 
 import algebra/arithmetic
 import data/bool
-import data/bytes (bytes-data)
+import data/bytes (bytes-data, copy-range)
 import data/bytes as bytes
 import data/machine (wrapping-add-i64)
 import data/nat as nat
 import data/option hiding (map)
+import data/path (from-string)
 import data/result hiding (from, map)
 import data/string as string
+import effect/fs (IsOther, file-meta-kind)
+import effect/fs as fs
 import relation/eq
 import relation/ord
 import text/scan (string-lines)
@@ -156,9 +159,6 @@ c-string t = string/to-bytes (string/concat t "\u{0}")
 int-one: Bytes
 int-one = string/to-bytes "\u{1}\u{0}\u{0}\u{0}"
 
-int-zero: Bytes
-int-zero = string/to-bytes "\u{0}\u{0}\u{0}\u{0}"
-
 -- ------------------------------------------------------------------
 -- Listening
 -- ------------------------------------------------------------------
@@ -172,13 +172,40 @@ remove path =
 close: I64 -> [IO] Unit
 close fd = if c-close fd < 0 then () else ()
 
--- | Listen on a path, replacing any socket file already there.
+-- | Listen on a path, replacing a socket already there. Anything else
+-- at the path is left alone, and then there is no listening.
 listen-at: String -> [IO] Option I64
 listen-at path = case address path of
   None -> None
-  Some sa -> do
-    _ <- remove path
-    bind-listener sa (c-socket 0)
+  Some sa -> case fs/metadata (from-string path) of
+    Ok m -> (case file-meta-kind m of
+      IsOther -> do
+        _ <- remove path
+        bind-listener sa (c-socket 0)
+      _ -> None)
+    Err _ -> bind-listener sa (c-socket 0)
+
+-- | A connection to whoever listens at an address, if anyone does.
+connect-to: Bytes -> [IO] Option I64
+connect-to sa =
+  let fd = c-socket 0 in
+  if fd < 0 then None
+  else if hold sa (c-connect fd (bytes-data sa)) < 0 then do
+    _ <- close fd
+    None
+  else Some fd
+
+-- | Stop listening and remove the socket, unless another desk has since
+-- put its own there. With this listener closed, only another one can
+-- still answer at the path.
+stop-listening: I64 -> String -> [IO] Unit
+stop-listening fd path = do
+  _ <- close fd
+  case address path of
+    None -> ()
+    Some sa -> case connect-to sa of
+      Some other -> close other
+      None -> remove path
 
 bind-listener: Bytes -> I64 -> [IO] Option I64
 bind-listener sa fd =
@@ -193,53 +220,55 @@ bind-listener sa fd =
          _ <- close fd
          None
 
--- | The next waiting caller, if there is one. Never blocks.
-accept-one: I64 -> [IO] Option I64
-accept-one listener =
-  let c = c-accept listener in
-  if c < 0 then None
-  else
-    let zero = int-zero
-        one = int-one
-        blocking = hold zero (c-set-nonblocking c (bytes-data zero))
-        quiet = hold one (c-no-sigpipe c (bytes-data one))
-    in if blocking < 0 || quiet < 0 then Some c else Some c
-
 -- ------------------------------------------------------------------
 -- Reading and writing
 -- ------------------------------------------------------------------
 
-read-chunk: I64 -> Nat -> [IO] Option String
+-- | What a read gave: bytes, the end of what the other side sends, or
+-- nothing. On a non-blocking socket nothing means nothing yet.
+data Chunk
+  | Got: Bytes -> Chunk
+  | Ended: Chunk
+  | Nothing: Chunk
+
+join: Bytes -> Bytes -> Bytes
+join a b =
+  let n = bytes/len a in
+  let out = bytes/new (n + bytes/len b) in
+  let u = copy-range out a 0 0 n in
+  let v = copy-range out b n 0 (bytes/len b) in out
+
+read-chunk: I64 -> Nat -> [IO] Chunk
 read-chunk fd size =
   let size-i = case nat/checked-to-i64 size of
         Some v -> v
         None -> 0
       buf = bytes/new size
       n = hold buf (c-read fd (bytes-data buf) size-i)
-  in if n <= 0 then None
+  in if n < 0 then Nothing
      else case nat/checked-from-i64 n of
-       None -> None
-       Some got -> string/from-bytes-range buf 0 got
+       None -> Nothing
+       Some got ->
+         if got == 0 then Ended
+         else if got <= bytes/len buf then
+           let out = bytes/new got in
+           let u = copy-range out buf 0 0 got in Got out
+         else Nothing
 
--- | The first line a caller sends.
-read-line: I64 -> [IO] String
-read-line fd = case read-chunk fd 4096 of
-  None -> ""
-  Some text -> case string-lines text of
-    Cons l _ -> l
-    Nil -> ""
-
+-- | Everything the other side sends until it closes. The pieces are
+-- joined as bytes, because a piece can end in the middle of a character.
 #[diverges]
-read-all: I64 -> String -> [IO] String
+read-all: I64 -> Bytes -> [IO] Bytes
 read-all fd acc = case read-chunk fd 65536 of
-  None -> acc
-  Some text -> read-all fd (string/concat acc text)
+  Got more -> read-all fd (join acc more)
+  _ -> acc
 
--- | Write a buffer from an offset until all of it is sent.
+-- | Write a buffer from an offset until all of it is sent or no more is
+-- taken. Returns the offset reached.
 #[diverges]
-write-from: I64 -> Bytes -> Nat -> Nat -> [IO] Unit
+write-from: I64 -> Bytes -> Nat -> Nat -> [IO] Nat
 write-from fd b off len =
-  if off >= len then ()
+  if off >= len then off
   else
     let base = bytes-data b
         off-i = case nat/checked-to-i64 off of
@@ -249,16 +278,102 @@ write-from fd b off len =
           Some v -> v
           None -> 0
         n = hold b (c-write fd (wrapping-add-i64 base off-i) rest-i)
-    in if n <= 0 then ()
+    in if n <= 0 then off
        else case nat/checked-from-i64 n of
          Some sent -> write-from fd b (off + sent) len
-         None -> ()
+         None -> off
 
-write-bytes: I64 -> Bytes -> [IO] Unit
+write-bytes: I64 -> Bytes -> [IO] Nat
 write-bytes fd b = write-from fd b 0 (bytes/len b)
 
-write-text: I64 -> String -> [IO] Unit
+write-text: I64 -> String -> [IO] Nat
 write-text fd text = write-bytes fd (string/to-bytes text)
+
+-- ------------------------------------------------------------------
+-- Callers
+-- ------------------------------------------------------------------
+
+-- | A caller being served: what it has sent so far, and once it has
+-- asked, the reply and how much of it is sent. `active` is when it last
+-- made progress.
+data Caller = {
+  fd: I64,
+  heard: Bytes,
+  reply: Option (Bytes, Nat),
+  active: Nat,
+}
+
+-- | How far a caller has come.
+data Progress
+  | Waiting: Caller -> Progress
+  | Asked: Caller -> String -> Progress
+  | Finished: Progress
+
+-- | The most a caller may send. A request is one short line.
+request-limit: Nat
+request-limit = 4096
+
+-- | The next waiting caller, if there is one. Never blocks.
+accept-one: Nat -> I64 -> [IO] Option Caller
+accept-one now listener =
+  let c = c-accept listener in
+  if c < 0 then None
+  else
+    let one = int-one
+        ready = hold one (c-set-nonblocking c (bytes-data one)) >= 0
+          && hold one (c-no-sigpipe c (bytes-data one)) >= 0
+    in if ready then Some (Caller { fd = c, heard = bytes/new 0, reply = None, active = now })
+       else do
+         _ <- close c
+         None
+
+-- | Give a caller its reply; `advance` sends it.
+replying: Nat -> String -> Caller -> Caller
+replying now text c = Caller { ..c, reply = Some (string/to-bytes text, 0), active = now }
+
+finish: Caller -> [IO] Progress
+finish c = do
+  _ <- close c.fd
+  Finished
+
+-- | Keep a caller for later, unless it has been idle too long.
+keep: Nat -> Nat -> Caller -> [IO] Progress
+keep now patience c = if now > c.active + patience then finish c else Waiting c
+
+-- | The request in what a caller sent: its first line.
+asked: Caller -> [IO] Progress
+asked c = case string/from-bytes c.heard of
+  None -> finish c
+  Some text -> case string-lines text of
+    Cons l _ -> Asked c l
+    Nil -> finish c
+
+has-newline: Bytes -> Bool
+has-newline b = 0 <= bytes/find-byte-from b 0 (bytes/len-i64 b) 10
+
+-- | Keep a caller whose reply is not all sent. Sending some of it counts
+-- as progress.
+keep-sending: Nat -> Nat -> Bytes -> Nat -> Nat -> Caller -> [IO] Progress
+keep-sending now patience b off off2 c =
+  if off2 > off then Waiting (Caller { ..c, reply = Some (b, off2), active = now })
+  else keep now patience c
+
+-- | Read from a caller or write to it, as far as can be done at once. A
+-- line without its newline counts as a request once the caller has
+-- finished sending.
+advance: Nat -> Nat -> Caller -> [IO] Progress
+advance now patience c = case c.reply of
+  Some (b, off) -> do
+    off2 <- write-from c.fd b off (bytes/len b)
+    if off2 >= bytes/len b then finish c else keep-sending now patience b off off2 c
+  None -> case read-chunk c.fd request-limit of
+    Nothing -> keep now patience c
+    Ended -> asked c
+    Got more ->
+      let c2 = Caller { ..c, heard = join c.heard more, active = now } in
+      if has-newline c2.heard then asked c2
+      else if bytes/len c2.heard >= request-limit then finish c2
+      else Waiting c2
 
 -- ------------------------------------------------------------------
 -- Calling
@@ -268,14 +383,13 @@ write-text fd text = write-bytes fd (string/to-bytes text)
 call: String -> String -> [IO] Result String String
 call path line = case address path of
   None -> Err "the socket path is too long"
-  Some sa ->
-    let fd = c-socket 0 in
-    if fd < 0 then Err "cannot open a socket"
-    else if hold sa (c-connect fd (bytes-data sa)) < 0 then do
-      _ <- close fd
-      Err (string/concat "no desk is listening at " path)
-    else do
+  Some sa -> case connect-to sa of
+    None -> Err (string/concat "no desk is listening at " path)
+    Some fd -> do
       _ <- write-text fd (string/concat line "\n")
-      reply <- read-all fd ""
+      reply <- read-all fd (bytes/new 0)
       _ <- close fd
-      Ok reply
+      case string/from-bytes reply of
+        None -> Err "the reply is not text"
+        Some "" -> Err "desk closed the connection without answering"
+        Some text -> Ok text
