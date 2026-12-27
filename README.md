@@ -179,16 +179,17 @@ Not built yet:
 
 ## Building and running
 
-The Cinch toolchain is built from source under `vendor/` (ignored by
-git). On this machine `vendor` is a link to the toolchain already built
-in the `cinch-playground` repository, which other work there also uses:
+You need:
 
-```sh
-ln -s ../cinch-playground/vendor vendor
-```
+- macOS on Apple silicon.
+- `git` and `jq`.
+- A nightly `cinch`, used only as the seed that builds the toolchain.
+- The Cinch toolchain and the `terminal-ui` package, built from source
+  under `vendor/` (ignored by git). `src/terminal-ui` and
+  `src/terminal-ui.cinch` are links into `vendor/`, so they point nowhere
+  in a fresh clone until this step is done.
 
-To build the toolchain, with `git`, `jq` and a nightly `cinch` already
-installed (the nightly is the seed for the bootstrap):
+To build the toolchain, from the root of this repository:
 
 ```sh
 git clone --depth 1 https://github.com/iand675/cinch.git vendor/cinch
@@ -199,9 +200,10 @@ CINCH_SHARED_CACHE="$PWD/build/shared-cache" tooling/bootstrap.sh build \
 mkdir -p ../pinned
 git archive $(jq -r .revision compiler/pins/stage0.lock.json) packages/terminal-ui \
   | tar -x -C ../pinned
+cd ../..
 ```
 
-Then, in this repository:
+Then:
 
 ```sh
 ./build.sh          # build bin/desk
