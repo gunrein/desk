@@ -11,11 +11,8 @@ import data/bytes as bytes
 import data/machine (wrapping-add-i64)
 import data/nat as nat
 import data/option hiding (map)
-import data/path (from-string)
 import data/result hiding (from, map)
 import data/string as string
-import effect/fs (IsOther, file-meta-kind)
-import effect/fs as fs
 import relation/eq
 import relation/ord
 import text/scan (string-lines)
@@ -100,6 +97,29 @@ prim c-no-sigpipe: I64 -> I64 -> I64
   } when os darwin uses (setsockopt: I32 -> I32 -> I32 -> I64 -> U32 -> I32)
   llvm { ret i64 -1 }
 
+-- setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, time, 16): a read that gets
+-- nothing for that long gives up.
+prim c-receive-timeout: I64 -> I64 -> I64
+  unsafe llvm {
+    %f = trunc i64 %0 to i32
+    %p = inttoptr i64 %1 to ptr
+    %r = call i32 @setsockopt(i32 %f, i32 65535, i32 4102, ptr %p, i32 16)
+    %x = sext i32 %r to i64
+    ret i64 %x
+  } when os darwin uses (setsockopt: I32 -> I32 -> I32 -> I64 -> U32 -> I32)
+  llvm { ret i64 -1 }
+
+-- lstat(path, buffer): what is at a path, not following a link.
+prim c-lstat: I64 -> I64 -> I64
+  unsafe llvm {
+    %p = inttoptr i64 %0 to ptr
+    %b = inttoptr i64 %1 to ptr
+    %r = call i32 @lstat(ptr %p, ptr %b)
+    %x = sext i32 %r to i64
+    ret i64 %x
+  } when os darwin uses (lstat: I64 -> I64 -> I32)
+  llvm { ret i64 -1 }
+
 prim c-read: I64 -> I64 -> I64 -> I64
   unsafe llvm {
     %f = trunc i64 %0 to i32
@@ -159,6 +179,33 @@ c-string t = string/to-bytes (string/concat t "\u{0}")
 int-one: Bytes
 int-one = string/to-bytes "\u{1}\u{0}\u{0}\u{0}"
 
+-- | How long, in seconds, `call` waits for a reply.
+call-patience: Nat
+call-patience = 10
+
+-- | A `timeval` of ten seconds (`call-patience`): the seconds as eight
+-- bytes, lowest first, then the microseconds.
+ten-seconds: Bytes
+ten-seconds = string/to-bytes (string/concat "\u{a}" (string/repeat 15 "\u{0}"))
+
+-- | What is at a path.
+data Occupant
+  | Vacant: Occupant
+  | Socket: Occupant
+  | Other: Occupant
+
+-- | What is at a path. `lstat` fills a `struct stat`, which on Apple
+-- silicon is 144 bytes with the mode in bytes 4 and 5, lowest first. The
+-- top four bits of the mode are the kind of file; 12 is a socket.
+occupant: String -> [IO] Occupant
+occupant path =
+  let c = c-string path
+      buf = bytes/new 256
+      r = hold buf (hold c (c-lstat (bytes-data c) (bytes-data buf)))
+  in if r < 0 then Vacant
+     else if bytes/get buf 5 / 16 == 12 then Socket
+     else Other
+
 -- ------------------------------------------------------------------
 -- Listening
 -- ------------------------------------------------------------------
@@ -177,13 +224,14 @@ close fd = if c-close fd < 0 then () else ()
 listen-at: String -> [IO] Option I64
 listen-at path = case address path of
   None -> None
-  Some sa -> case fs/metadata (from-string path) of
-    Ok m -> (case file-meta-kind m of
-      IsOther -> do
+  Some sa -> do
+    there <- occupant path
+    case there of
+      Vacant -> bind-listener sa (c-socket 0)
+      Socket -> do
         _ <- remove path
         bind-listener sa (c-socket 0)
-      _ -> None)
-    Err _ -> bind-listener sa (c-socket 0)
+      Other -> None
 
 -- | A connection to whoever listens at an address, if anyone does.
 connect-to: Bytes -> [IO] Option I64
@@ -379,17 +427,21 @@ advance now patience c = case c.reply of
 -- Calling
 -- ------------------------------------------------------------------
 
--- | Send one request line to a listening desk and return its reply.
+-- | Send one request line to a listening desk and return its reply. A
+-- desk that is stopped, or busy for longer than `call-patience`, gives
+-- no reply; the request may still be performed when it comes back.
 call: String -> String -> [IO] Result String String
 call path line = case address path of
   None -> Err "the socket path is too long"
   Some sa -> case connect-to sa of
     None -> Err (string/concat "no desk is listening at " path)
     Some fd -> do
+      let wait = ten-seconds
+      _ <- if hold wait (c-receive-timeout fd (bytes-data wait)) < 0 then () else ()
       _ <- write-text fd (string/concat line "\n")
       reply <- read-all fd (bytes/new 0)
       _ <- close fd
       case string/from-bytes reply of
         None -> Err "the reply is not text"
-        Some "" -> Err "desk closed the connection without answering"
+        Some "" -> Err (string/concat-all ["desk did not answer within ", string/from-nat call-patience, " seconds, or closed the connection"])
         Some text -> Ok text

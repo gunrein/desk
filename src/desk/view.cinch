@@ -24,7 +24,8 @@ import desk/core (
   NavDown, NavIn, NavTop, NavUp, Navigation, OnChange, OnDir, OnFile, OnNothing, Preview, PreviewDir, PreviewError,
   PreviewLoading, PreviewNone, PreviewText, Reload, State, Unreadable, Verb, ViewFiles, ViewGit,
   Workspace, all-actions, available, changes, current, cursor, entries, first-key, hint, in-files,
-  in-view, layer, menu-items, name, parent, preview, shown, subject, title
+  in-view, layer, menu-items, name, parent, preview, preview-scroll, shown, shown-key, subject, title,
+  PreviewDown, PreviewUp
 )
 
 -- ------------------------------------------------------------------
@@ -187,8 +188,9 @@ preview-rows w rows s = case preview s of
   PreviewError why -> note w why
   PreviewDir l -> listing-rows w rows s.show-hidden None l
   PreviewText ls ->
-    if in-files s then map (\l -> fit w (string/concat " " (clean l))) (take rows ls)
-    else map (diff-line w) (take rows ls)
+    let from = drop (preview-scroll s) ls in
+    if in-files s then map (\l -> fit w (string/concat " " (clean l))) (take rows from)
+    else map (diff-line w) (take rows from)
 
 preview-title: State -> String
 preview-title s = case subject s of
@@ -345,12 +347,14 @@ edit-pane w h s = case buffer s of
         path = case s.editing of
           Some p -> p
           None -> ""
-        mark = if b.dirty then " [modified]" else ""
-        heading = string/concat-all ["edit: ", fit-tail (saturating-sub inner 22) (clean path), mark]
+        mark = if b.stale then " [modified; changed on disk]" else if b.dirty then " [modified]" else ""
+        heading = string/concat-all ["edit: ", fit-tail (saturating-sub inner (11 + string/length mark)) (clean path), mark]
     in pane heading w h (text-rows-from gutter text-w off b.top b (take rows (drop b.top b.lines)))
 
 -- | The bar in the editor. A file is always being typed in, so its
--- commands are chords.
+-- commands are chords. This bar, the find bar and the commit bar are
+-- written out here, not built from the action table as the resting bar
+-- and the menus are.
 typing-bar: Nat -> State -> String
 typing-bar w s =
   if not (s.message == "") then fit w (string/concat-all [strong " EDIT ", " ", warn (clean s.message)])
@@ -404,6 +408,8 @@ in-bar: State -> Action -> Bool
 in-bar s a = case a of
   NavTop -> False
   NavBottom -> False
+  PreviewDown -> False
+  PreviewUp -> False
   Reload -> False
   Cancel -> False
   ViewFiles -> not (in-files s)
@@ -442,7 +448,10 @@ hint-bar w s =
       typed = case s.field of
         Some FilterField -> string/concat-all [key-colour "filter: ", clean s.filter, "▏", dim "⏎ keep  esc clear "]
         _ -> if s.filter == "" then "" else string/concat-all [key-colour "filter: ", clean s.filter, dim " (esc clears) "]
-      lead = if not (s.message == "") then warn (string/concat-all [" ", clean s.message, " "])
+      lead = if not (s.message == "") then
+               (case s.field of
+                 Some FilterField -> string/concat-all [strong here, typed, warn (string/concat-all [" ", clean s.message, " "])]
+                 _ -> warn (string/concat-all [" ", clean s.message, " "]))
              else if not (s.notice == "") then string/concat (strong here) (added (string/concat-all [clean s.notice, " "]))
              else string/concat (strong here) typed
       items = string/join (concat-map (bar-item s) local) "  "
@@ -453,11 +462,11 @@ hint-bar w s =
        , fit w (string/concat (string/repeat (visible-width (strong here)) " ") (string/concat " " everywhere))
        ]
 
-menu-row: Nat -> Bool -> (Action, Result String Unit) -> String
-menu-row w is-chosen item = case item of
+menu-row: Nat -> State -> Bool -> (Action, Result String Unit) -> String
+menu-row w s is-chosen item = case item of
   (a, can) ->
     let lead = if is-chosen then " ▸ " else "   "
-        key = pad-right 8 (key-label (first-key a))
+        key = pad-right 8 (key-label (shown-key a s))
         what = pad-right 30 (title a)
         tail = case can of
           Ok _ -> name a
@@ -467,10 +476,10 @@ menu-row w is-chosen item = case item of
       Err _ -> if is-chosen then chosen text else dim text
       Ok _ -> if is-chosen then chosen text else text
 
-menu-rows-from: Nat -> Nat -> Nat -> List (Action, Result String Unit) -> List String
-menu-rows-from w i cursor items = case items of
+menu-rows-from: Nat -> State -> Nat -> Nat -> List (Action, Result String Unit) -> List String
+menu-rows-from w s i cursor items = case items of
   Nil -> Nil
-  Cons it rest -> Cons (menu-row w (i == cursor) it) (menu-rows-from w (i + 1) cursor rest)
+  Cons it rest -> Cons (menu-row w s (i == cursor) it) (menu-rows-from w s (i + 1) cursor rest)
 
 subject-label: State -> String
 subject-label s = case subject s of
@@ -508,7 +517,7 @@ menu-lines w max-rows m s =
       top = fit w (string/concat-all [strong (string/concat-all [" ", heading, " "]), "  ", filter-text])
       body = case items of
         Nil -> [fit w (dim "   no action matches")]
-        _ -> take rows (drop off (menu-rows-from w 0 m.cursor items))
+        _ -> take rows (drop off (menu-rows-from w s 0 m.cursor items))
       note-text = if s.message == "" then "" else warn (string/concat-all ["  ", clean s.message])
       foot = fit w (string/concat-all
         [ " ", key-colour "↑↓", " move  ", key-colour "⏎", " run  ", key-colour "esc", " close"

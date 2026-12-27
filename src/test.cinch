@@ -20,7 +20,7 @@ import desk/core (
   GitCommit, GitDiffRead, GitDone, GitStage, GitStatus, GitStatusRead, GitUnstage, Loaded, MenuAll,
   MenuContext, Msg, NavBottom, NavDown, NavIn, NavOut, NavTop, NavUp, Pressed, PreviewText,
   ReadDir, ReadFile, Reload, Resized, StageChange, State, TypeText, typed, UnstageChange, ViewFiles,
-  ViewGit, watching, all-actions, available, changes, count, cursor, entries, first-key, initial, keys,
+  ViewGit, watching, EraseText, TextDelete, PreviewDown, PreviewUp, preview-scroll, shown-key, all-actions, available, changes, count, cursor, entries, first-key, initial, keys,
   menu-items, name, parse-status, preview, selected, selected-change, step, title
 )
 import desk/gate (Outside, permits)
@@ -785,6 +785,48 @@ cases =
       holds-throughout cursor-shown script home)
   , ("the screen tiles the window exactly through a long run", holds-throughout tiles script home)
   , ("the screen tiles the window while loading", tiles (state-after [Resized 100 30] (initial "/a/b")))
+  , ("an outside caller's nav.out leaves the editor for the files",
+      string/has-substring "\"ok\":true" (reply "do nav.out" typing-in)
+      && string/has-substring "\"view\":\"files\"" (reply "inspect" (requests ["do nav.out"] typing-in)))
+  , ("an action that a field cannot take is refused with a reason, not dropped",
+      string/has-substring "close the field first" (reply "do nav.out" (state-after (press ["/"]) home)))
+  , ("an outside caller's nav.in in the editor is refused, not dropped",
+      string/has-substring "already open" (reply "do nav.in" typing-in))
+  , ("the gate refuses an outside caller typing, erasing and deleting",
+      all (\a -> case permits Outside a of
+        Err _ -> True
+        Ok _ -> False) [TypeText "x", EraseText, TextDelete])
+  , ("a preview scrolls down and up, and stops at its ends",
+      (let s = state-after [Act (NavDown 2), FileRead "/home/proj/a.txt" (Ok long-text)] home
+           down = state-after (press ["pgdown"]) s
+       in preview-scroll s == 0 && preview-scroll down == 10
+          && preview-scroll (state-after (press ["K"]) down) == 0
+          && (state-after (press ["pgup"]) s).message == "already at the top"
+          && preview-scroll (state-after (replicate 20 (Act PreviewDown)) s) == 59))
+  , ("a scrolled preview is drawn from the line it was scrolled to",
+      (let numbered = string/join (map (\n -> string/concat "row" (string/from-nat n)) (indices-below 60)) "\n"
+           s = state-after [Act (NavDown 2), FileRead "/home/proj/a.txt" (Ok numbered), Pressed "pgdown"] home
+           screen = string/join (render-lines s) "\n"
+       in string/has-substring "row49" screen && not (string/has-substring "row59" screen)))
+  , ("the preview of another row starts at its top",
+      preview-scroll (state-after
+        [Act (NavDown 2), FileRead "/home/proj/a.txt" (Ok long-text), Pressed "pgdown", Act (NavDown 1)
+        , FileRead "/home/proj/b.txt" (Ok long-text)] home) == 0)
+  , ("a diff scrolls too",
+      (let s = state-after [GitDiffRead "S:a.txt" (Ok long-text)] git-home in
+       preview-scroll (state-after (press ["J"]) s) == 10))
+  , ("in the editor a menu shows the key that works there, not one that types",
+      shown-key ViewFiles typing-in == "ctrl+1" && shown-key AppQuit typing-in == "ctrl+q"
+      && shown-key (NavDown 1) typing-in == "" && shown-key ViewGit home == "2")
+  , ("a file that changes on disk under unsaved changes is announced once",
+      (let once = state-after [Pressed "x", FileRead "/home/proj/a.txt" (Ok "other\n")] typing-in
+           twice = state-after [Pressed "right", FileRead "/home/proj/a.txt" (Ok "other\n")] once
+       in string/has-substring "changed on disk" once.notice && twice.notice == ""
+          && text-of twice == ["xone", "two"]
+          && any (\l -> string/has-substring "changed on disk" l) (render-lines twice)))
+  , ("the message of a refusal does not hide the filter being typed",
+      any (\l -> string/has-substring "filter: " l && string/has-substring "is not bound" l)
+        (render-lines (state-after (press ["/", "a", "f5"]) home)))
   ]
 
 failures: List (String, Bool) -> List String

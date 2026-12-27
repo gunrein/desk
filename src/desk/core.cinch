@@ -6,7 +6,7 @@
 --
 -- `step` takes a message and a state and returns the new state and the
 -- effects it requests. Nothing in this module performs I/O. The shell
--- (`main`) performs the effects and sends the results back as messages.
+-- (`desk/shell`) performs the effects and sends the results back as messages.
 --
 -- Keys follow one rule in every view: where there is a text cursor (a
 -- field or an open menu), characters type; everywhere else they act.
@@ -100,7 +100,8 @@ data EditKind
 -- line shown. `anchor` is the other end of the selection, if there is
 -- one; the cursor is the end that moves. `base` is the file's text when it
 -- was last read or written; `conflict` records that a save found the file
--- on disk no longer matches it.
+-- on disk no longer matches it, and `stale` that a read found the same
+-- while the buffer had unsaved changes.
 data Buffer = {
   lines: List String,
   row: Nat,
@@ -112,6 +113,7 @@ data Buffer = {
   final-newline: Bool,
   base: String,
   conflict: Bool,
+  stale: Bool,
   undo: List Snap,
   redo: List Snap,
   last: EditKind,
@@ -148,7 +150,9 @@ data Effect
 -- `requested` holds the keys of the reads already asked for. `commands`
 -- holds writes that an action has asked for and the shell has not yet
 -- been given. `focus` names the selected row of a view; `row` is where
--- the cursor falls back to when no row has that name.
+-- the cursor falls back to when no row has that name. `scroll` is how far
+-- down the preview or diff of one subject is shown: the subject's key and
+-- the first line. For any other subject the preview starts at its top.
 data State = {
   view: View,
   cwd: String,
@@ -163,6 +167,7 @@ data State = {
   git-diffs: List (String, Result String (List String)),
   git-focus: Option String,
   git-row: Nat,
+  scroll: (String, Nat),
   requested: List String,
   commands: List Effect,
   filter: String,
@@ -193,6 +198,7 @@ initial dir = State
   , git-diffs = []
   , git-focus = None
   , git-row = 0
+  , scroll = ("", 0)
   , requested = []
   , commands = []
   , filter = ""
@@ -234,6 +240,8 @@ data Action
   | NavBottom: Action
   | NavIn: Action
   | NavOut: Action
+  | PreviewDown: Action
+  | PreviewUp: Action
   | FilesToggleHidden: Action
   | GitStage: Action
   | GitUnstage: Action
@@ -593,8 +601,10 @@ scroll-to-cursor rows b =
   else if rows > 0 && b.row >= b.top + rows then Buffer { ..b, top = saturating-sub (b.row + 1) rows }
   else b
 
--- The editor's pane shows at least this many fewer lines than the
--- window has rows: its frame, and a hint bar of up to two lines.
+-- | The number of lines the editor's pane shows: the window's rows less
+-- the pane's frame and the one-line bar. `desk/view` draws as many.
+edit-rows: Nat -> Nat
+edit-rows height = saturating-sub height 3
 
 -- | A new buffer for a file as read.
 buffer-of: Doc -> Buffer
@@ -603,7 +613,7 @@ buffer-of d = Buffer
       Nil -> [""]
       ls -> ls)
   , row = 0, col = 0, top = 0, anchor = None, dirty = False, crlf = d.crlf, final-newline = d.final-newline
-  , base = d.text, conflict = False, undo = [], redo = [], last = Moved
+  , base = d.text, conflict = False, stale = False, undo = [], redo = [], last = Moved
   }
 
 -- | The text of a buffer as it is written to the file, with the line
@@ -842,6 +852,26 @@ preview s = case subject s of
       Some (Ok ls) -> PreviewText ls
       Some (Err why) -> PreviewError why
 
+-- | The key of the thing whose preview or diff is shown.
+subject-key: State -> String
+subject-key s = case subject s of
+  OnFile p -> p
+  OnDir p -> p
+  OnChange c -> change-key c
+  _ -> ""
+
+-- | The number of lines in the preview or diff, if it is text.
+preview-length: State -> Nat
+preview-length s = case preview s of
+  PreviewText ls -> length-nat ls
+  _ -> 0
+
+-- | The first line of the preview or diff that is shown.
+preview-scroll: State -> Nat
+preview-scroll s = case s.scroll of
+  (k, at) ->
+    if k == subject-key s then clamp-cursor (preview-length s) at else 0
+
 -- | The reads the screen needs.
 wanted: State -> List Effect
 wanted s =
@@ -951,6 +981,16 @@ available a s = case a of
     else if in-git s then Err "the git view has no parent"
     else if s.cwd == "/" then Err "already at the root"
     else Ok ()
+  PreviewDown ->
+    if in-edit s then Err "only in the files and git views"
+    else if preview-length s == 0 then Err "there is no text to scroll"
+    else if preview-scroll s + 1 >= preview-length s then Err "already at the end"
+    else Ok ()
+  PreviewUp ->
+    if in-edit s then Err "only in the files and git views"
+    else if preview-length s == 0 then Err "there is no text to scroll"
+    else if preview-scroll s == 0 then Err "already at the top"
+    else Ok ()
   FilesToggleHidden -> if in-files s then Ok () else Err "only in the file browser"
   GitStage -> case subject s of
     OnChange c -> if c.staged then Err "already staged" else Ok ()
@@ -1031,7 +1071,7 @@ data Layer
 -- the hint bar and the key lookup are all built from this list.
 all-actions: List Action
 all-actions =
-  [ NavDown 1, NavUp 1, NavTop, NavBottom, NavIn, NavOut
+  [ NavDown 1, NavUp 1, NavTop, NavBottom, NavIn, NavOut, PreviewDown, PreviewUp
   , FilterStart, FilesToggleHidden, GitStage, GitUnstage, GitCommit, EditSave, EditUndo, EditRedo, EditFind, FindNext, SelectAll, EditCopy, EditCut, EditPaste
   , EditClose, EditDiscard, Reload
   , ViewFiles, ViewGit, ViewEdit, MenuContext, MenuAll, Cancel, AppQuit
@@ -1045,6 +1085,8 @@ name a = case a of
   NavBottom -> "nav.bottom"
   NavIn -> "nav.in"
   NavOut -> "nav.out"
+  PreviewDown -> "preview.down"
+  PreviewUp -> "preview.up"
   FilesToggleHidden -> "files.toggle-hidden"
   GitStage -> "git.stage"
   GitUnstage -> "git.unstage"
@@ -1082,6 +1124,8 @@ title a = case a of
   NavBottom -> "Go to the last row"
   NavIn -> "Open"
   NavOut -> "Go out: to the parent directory, or from a file to the files"
+  PreviewDown -> "Scroll the preview or diff down"
+  PreviewUp -> "Scroll the preview or diff up"
   FilesToggleHidden -> "Show or hide hidden files"
   GitStage -> "Stage this change"
   GitUnstage -> "Unstage this change"
@@ -1120,6 +1164,8 @@ hint a s = case a of
   NavBottom -> "last"
   NavIn -> "open"
   NavOut -> if in-edit s then "files" else "parent"
+  PreviewDown -> "scroll down"
+  PreviewUp -> "scroll up"
   FilesToggleHidden -> "hidden"
   GitStage -> "stage"
   GitUnstage -> "unstage"
@@ -1157,6 +1203,8 @@ layer a = case a of
   NavBottom -> Navigation
   NavIn -> Navigation
   NavOut -> Navigation
+  PreviewDown -> Navigation
+  PreviewUp -> Navigation
   FilesToggleHidden -> Verb
   GitStage -> Verb
   GitUnstage -> Verb
@@ -1197,6 +1245,8 @@ keys a = case a of
   NavBottom -> ["G", "shift+g", "end"]
   NavIn -> ["l", "right", "enter"]
   NavOut -> ["h", "left"]
+  PreviewDown -> ["J", "shift+j", "pgdown"]
+  PreviewUp -> ["K", "shift+k", "pgup"]
   FilesToggleHidden -> ["."]
   GitStage -> ["s"]
   GitUnstage -> ["u"]
@@ -1232,6 +1282,8 @@ in-view: Action -> State -> Bool
 in-view a s = case a of
   FilesToggleHidden -> in-files s
   NavOut -> not (in-git s)
+  PreviewDown -> not (in-edit s)
+  PreviewUp -> not (in-edit s)
   FilterStart -> not (in-edit s)
   GitStage -> in-git s
   GitUnstage -> in-git s
@@ -1343,6 +1395,24 @@ key-action k s =
         None -> bound k)
   else bound k
 
+-- | The key to show beside an action: the first of its keys that
+-- performs it where the person is now. Where characters type, a
+-- character key types, and in the text of a file the keys that move
+-- within it belong to the text; such keys are passed over. Empty if no
+-- key performs the action here.
+shown-key: Action -> State -> String
+shown-key a s =
+  let closed = State { ..s, menu = None }
+      acts = \k -> case key-action k closed of
+        Some (TypeText _) -> False
+        Some (TextMove _ _) -> False
+        Some TextDelete -> False
+        _ -> True
+  in if not (has-field s) then first-key a
+     else case filter acts (keys a) of
+       Cons k _ -> k
+       Nil -> ""
+
 -- ------------------------------------------------------------------
 -- Menus
 -- ------------------------------------------------------------------
@@ -1441,13 +1511,19 @@ unsaved-snap sn = Snap { ..sn, dirty = True }
 -- | A file was read that has a buffer. If the file no longer holds what
 -- the buffer was made from, a buffer with no unsaved changes takes the
 -- new contents, keeping its place; one with unsaved changes is left
--- alone, and the person is told.
+-- alone, and the person is told once: the buffer is marked `stale`, which
+-- the editor's title shows for as long as it holds.
 refresh-buffer: String -> State -> State
 refresh-buffer path s = case (find-row path s.buffers, find-row path s.files) of
   (Some b, Some (Ok d)) ->
-    if d.text == b.base then s
+    if d.text == b.base then
+      (if b.stale then State { ..s, buffers = put path (Buffer { ..b, stale = False }) s.buffers } else s)
     else if b.dirty then
-      State { ..s, notice = string/concat (basename (from-string path)) " changed on disk; your changes are kept" }
+      (if b.stale then s
+       else State
+         { ..s, buffers = put path (Buffer { ..b, stale = True }) s.buffers
+         , notice = string/concat (basename (from-string path)) " changed on disk; your changes are kept"
+         })
     else
       let fresh = buffer-of d
           row = clamp-cursor (length-nat fresh.lines) b.row
@@ -1477,7 +1553,7 @@ saved path text s = case find-row path s.buffers of
   None -> s
   Some b ->
     let b2 = Buffer
-          { ..b, dirty = not (buffer-text b == text), base = text, conflict = False
+          { ..b, dirty = not (buffer-text b == text), base = text, conflict = False, stale = False
           , undo = map unsaved-snap b.undo, redo = map unsaved-snap b.redo
           }
     in stale-git (State
@@ -1538,7 +1614,7 @@ edit f s = case s.editing of
   None -> s
   Some p -> case find-row p s.buffers of
     None -> s
-    Some b -> State { ..s, buffers = put p (scroll-to-cursor (saturating-sub s.height 4) (f b)) s.buffers }
+    Some b -> State { ..s, buffers = put p (scroll-to-cursor (edit-rows s.height) (f b)) s.buffers }
 
 -- | Put the cursor on a row.
 move-to: Nat -> State -> State
@@ -1574,6 +1650,16 @@ set-filter f s =
   let named = nth (cursor s) (row-keys s) in
   set-focus named 0 (State { ..s, filter = f })
 
+-- | How far one scroll of the preview goes: half of what a pane shows.
+scroll-step: State -> Nat
+scroll-step s =
+  let half = saturating-sub s.height 4 / 2 in
+  if half == 0 then 1 else half
+
+-- | Show the preview or diff of the selected thing from a line.
+scroll-preview: Nat -> State -> State
+scroll-preview at s = State { ..s, scroll = (subject-key s, clamp-cursor (preview-length s) at) }
+
 open-menu: MenuKind -> State -> State
 open-menu k s = State { ..s, menu = Some (Menu { kind = k, filter = "", cursor = 0 }) }
 
@@ -1591,6 +1677,8 @@ act a s = case a of
   NavOut ->
     if in-edit s then State { ..s, view = FilesView, field = None }
     else go-to (parent-path s.cwd) (Some (basename (from-string s.cwd))) s
+  PreviewDown -> scroll-preview (preview-scroll s + scroll-step s) s
+  PreviewUp -> scroll-preview (saturating-sub (preview-scroll s) (scroll-step s)) s
   FilesToggleHidden ->
     let named = nth (cursor s) (row-keys s) in
     State { ..s, focus = named, row = cursor s, show-hidden = not s.show-hidden }
@@ -1631,7 +1719,7 @@ act a s = case a of
     None -> set-filter "" s)
   TypeText _ -> s
   EraseText -> s
-  TextMove m extend -> edit (move-cursor m extend (saturating-sub s.height 5)) s
+  TextMove m extend -> edit (move-cursor m extend (saturating-sub (edit-rows s.height) 1)) s
   TextDelete -> edit erase-forward s
   AppQuit -> State { ..s, quit = True }
 
@@ -1686,7 +1774,8 @@ leave-field f s = case f of
   TextField -> edit moved (State { ..s, view = FilesView, field = None })
 
 -- | An action while a field is focused. Typing changes the field's text,
--- `nav.in` accepts it and `app.cancel` leaves it. A commit message is
+-- `nav.in` accepts it and `app.cancel` leaves it. An action that cannot
+-- run until the field is closed says so; none is dropped in silence. A commit message is
 -- kept until git has taken it, so a commit that fails loses nothing.
 act-field: Action -> Field -> State -> State
 act-field a f s = case a of
@@ -1702,7 +1791,7 @@ act-field a f s = case a of
     TextField -> edit erase-back s)
   Cancel -> leave-field f s
   NavIn -> (case f of
-    TextField -> s
+    TextField -> run-closed a s
     FindField -> seek False s
     FilterField -> State { ..s, field = None }
     CommitField ->
@@ -1712,9 +1801,16 @@ act-field a f s = case a of
         { ..s, field = None
         , commands = append s.commands [CommitChanges s.cwd s.draft]
         })
-  NavOut -> s
-  FilterStart -> s
-  GitCommit -> s
+  NavOut -> (case f of
+    TextField -> run-closed a s
+    _ -> State { ..s, message = "close the field first: press esc" })
+  FilterStart -> (case f of
+    FilterField -> s
+    CommitField -> State { ..s, message = "close the field first: press esc" }
+    _ -> run-closed a s)
+  GitCommit -> (case f of
+    CommitField -> s
+    _ -> run-closed a s)
   MenuContext -> open-menu ContextMenu s
   MenuAll -> open-menu AllMenu s
   _ -> run-closed a s

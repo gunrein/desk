@@ -16,8 +16,8 @@ import relation/eq
 import data/result hiding (from, map)
 import desk/core (
   Action, AppQuit, CommitChanges, EditCopy, EditCut, EditDiscard, EditPaste, EditRedo, EditSave,
-  EditUndo, Effect, SetClipboard, GitCommit, WriteFile, GitDiff, GitStage, GitStatus, GitUnstage,
-  ReadDir, ReadFile, StageChange, UnstageChange
+  EditUndo, Effect, EraseText, SetClipboard, GitCommit, WriteFile, GitDiff, GitStage, GitStatus,
+  GitUnstage, ReadDir, ReadFile, StageChange, TextDelete, TypeText, UnstageChange
 )
 
 -- | Who asked for the action that led to an effect.
@@ -60,7 +60,9 @@ judge who e = case e of
     Outside -> Deny no-outside-saves)
 
 -- | Whether a caller may perform an action. The person at the keyboard
--- may do anything.
+-- may do anything. The actions that type and erase are refused here
+-- although no request can name them today: the rule must not depend on
+-- which names `desk/remote` happens to accept.
 permits: Principal -> Action -> Result String Unit
 permits who a = case who of
   Keyboard -> Ok ()
@@ -76,4 +78,7 @@ permits who a = case who of
     EditCut -> Err no-outside-edits
     EditPaste -> Err no-outside-edits
     EditCopy -> Err no-outside-edits
+    TypeText _ -> Err no-outside-edits
+    EraseText -> Err no-outside-edits
+    TextDelete -> Err no-outside-edits
     _ -> Ok ()

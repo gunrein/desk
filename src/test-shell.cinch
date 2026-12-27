@@ -40,6 +40,11 @@ worked res = case res of
   Ok _ -> True
   Err _ -> False
 
+worked-meta: Result fs/Error fs/FileMeta -> Bool
+worked-meta res = case res of
+  Ok _ -> True
+  Err _ -> False
+
 contents: String -> [IO] String
 contents path = case fs/read (from-string path) of
   Err _ -> "(unreadable)"
@@ -220,6 +225,9 @@ socket-tests top = do
   s0 <- settle (first-shell (join-path top "files") "")
   _ <- ignore (fs/write (from-string plain) (string/to-bytes "keep"))
   refused <- socket/listen-at plain
+  _ <- ignore (sh top "mkfifo pipe")
+  refused-pipe <- socket/listen-at (join-path top "pipe")
+  pipe-kept <- fs/metadata (from-string (join-path top "pipe"))
   kept <- contents plain
   first <- socket/listen-at path
   case first of
@@ -250,6 +258,9 @@ socket-tests top = do
         None -> ())
       gone <- fs/metadata (from-string path)
       [ ("a file that is not a socket is not replaced", kept == "keep" && (case refused of
+            None -> True
+            Some _ -> False))
+        , ("a named pipe is not replaced either", worked-meta pipe-kept && (case refused-pipe of
             None -> True
             Some _ -> False))
         , ("a silent caller does not hold up desk or another caller",

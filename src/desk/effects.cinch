@@ -45,9 +45,12 @@ fs-error e = case e of
   fs/InvalidName -> "invalid path"
   fs/IoError -> "the disk reported an error"
 
-stat-entries: String -> List String -> [IO] List Entry
-stat-entries dir names = case names of
-  Nil -> Nil
+-- | The entries for the names of a directory, last first. It keeps what
+-- it has made so far in `acc`, so a large directory does not deepen the
+-- stack.
+stat-entries: String -> List String -> List Entry -> [IO] List Entry
+stat-entries dir names acc = case names of
+  Nil -> acc
   Cons n rest -> do
     info <- fs/metadata (from-string (join-path dir n))
     let e = case info of
@@ -57,15 +60,14 @@ stat-entries dir names = case names of
                   IsDirectory -> True
                   _ -> False
             in Entry { name = n, is-dir = is-d, size = u64-to-nat (file-meta-size m) }
-    others <- stat-entries dir rest
-    Cons e others
+    stat-entries dir rest (Cons e acc)
 
 read-dir: String -> [IO] Result String (List Entry)
 read-dir dir = case fs/list (from-string dir) of
   Err e -> Err (fs-error e)
   Ok names -> do
-    es <- stat-entries dir names
-    Ok es
+    es <- stat-entries dir names Nil
+    Ok (reverse es)
 
 -- | Read a file as text. Only an ordinary file is opened: opening a
 -- named pipe would wait, perhaps for ever, for something to write to it.
@@ -101,7 +103,12 @@ run-script script program args =
 -- | Run a program and return all it printed, errors included. When it
 -- fails, the reason is the line of its output that says why.
 run-program: String -> List String -> [IO] Result String String
-run-program program args = case run-script "exec \"$0\" \"$@\" 2>&1" program args of
+run-program program args = outcome program (run-script "exec \"$0\" \"$@\" 2>&1" program args)
+
+-- | What a finished program gave: its output if it worked, and if not,
+-- its status and the line of its output that says why.
+outcome: String -> Result String (U64, Bytes) -> Result String String
+outcome program ran = case ran of
   Err why -> Err why
   Ok (status, out) ->
     if status == 0 then
@@ -117,17 +124,14 @@ run-program program args = case run-script "exec \"$0\" \"$@\" 2>&1" program arg
         Some why -> Err (string/concat-all [code, ": ", why])
         None -> Err code
 
--- | Run a program for what it prints on standard output alone. If it
--- fails it is run again to learn why, so it must change nothing.
+-- | Run a program for what it prints on standard output alone. The
+-- script holds back what the program writes to standard error and prints
+-- it only if the program fails, so the reason is known from one run.
 query-program: String -> List String -> [IO] Result String String
-query-program program args = case run-script "exec \"$0\" \"$@\" 2>/dev/null" program args of
-  Err why -> Err why
-  Ok (status, out) ->
-    if status == 0 then
-      case string/from-bytes out of
-        Some text -> Ok text
-        None -> Err "not text"
-    else run-program program args
+query-program program args = outcome program (run-script quiet-script program args)
+
+quiet-script: String
+quiet-script = "{ err=$(\"$0\" \"$@\" 2>&1 >&3 3>&-); } 3>&1; st=$?; [ \"$st\" -eq 0 ] || printf '%s\\n' \"$err\"; exit \"$st\""
 
 git-args: String -> List String -> List String
 git-args dir args = append ["-C", dir, "-c", "core.quotePath=false"] args
@@ -199,7 +203,7 @@ perform who e = case judge who e of
       res <- ask-git dir ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
       GitStatusRead res
     GitDiff dir c -> do
-      res <- ask-git dir (append (if c.staged then ["diff", "--no-color", "--cached"] else ["diff", "--no-color"]) (paths-of c))
+      res <- ask-git dir (append (if c.staged then ["diff", "--no-color", "--no-ext-diff", "--cached"] else ["diff", "--no-color", "--no-ext-diff"]) (paths-of c))
       GitDiffRead (change-key c) res
     StageChange dir c -> do
       res <- git dir (Cons "add" (paths-of c))

@@ -16,13 +16,15 @@ Built and working:
 - The pure core (`src/desk/core.cinch`): state, actions, messages, effects,
   the action table, key lookup and menus.
 - The file browser: Miller columns with a plain-text preview, hidden files
-  off by default.
+  off by default. `J` or `pgdown` and `K` or `pgup` scroll the preview by
+  half a pane; the preview of another row starts at its top.
 - The git view (`2`; `1` returns to the files): the staged and unstaged
   changes on the left, and the diff of the selected change on the right.
   `s` stages the selected path, `u` unstages it, and `c` opens a one-line
   commit message; `enter` commits the staged changes. The message is kept
   until git has taken it, so a commit that a hook refuses loses nothing.
-  A rename is one row, and is staged and unstaged as a whole.
+  A rename is one row, and is staged and unstaged as a whole. The diff
+  scrolls with the same keys as the preview.
 - The editor (`l` or `enter` on a file; `3` returns to the open file). A
   file is always being typed in: there is no second state. Its commands
   are chords, and Command works in place of Control:
@@ -49,12 +51,17 @@ Built and working:
   what the screen needs (the listings, the previewed file, the git
   status and diff) and the open file. An open file with no unsaved
   changes takes the new contents and keeps its place; one with unsaved
-  changes is left alone, and the bar says it changed on disk.
+  changes is left alone: the bar says once that it changed on disk, and
+  the editor's title says so for as long as it is true.
 - `/` filters the focused list in both views. `enter` keeps the filter
   and `esc` clears it.
 - The hint bar, the "what can I do here?" menu (`space`) and the list of
-  all actions (`?`). Both are computed from the action table. An action
-  that cannot run is shown with its reason.
+  all actions (`?`). The resting bar of the files and git views and both
+  menus are computed from the action table. The bars of the editor, of
+  find and of the commit message are written out by hand in
+  `src/desk/view.cinch`. An action that cannot run is shown with its
+  reason. A menu shows, beside each action, the key that performs it
+  where the person is: in the editor `ctrl+1`, not `1`, which would type.
 - Each message is a transaction (`src/desk/shell.cinch`): a key, a paste
   or an outside request is taken through to the end of everything it
   causes, effects and their results included, before the next is looked
@@ -69,19 +76,24 @@ Built and working:
   - `desk actions` prints every action as JSON, with its keys, and whether
     it can run now and why not.
   - The exit status is 0, 1 if the request was refused, or 2 if no `desk`
-    answered. That last error goes to standard error.
+    answered. That last error goes to standard error. A `desk` that is
+    stopped, or busy for more than ten seconds (a slow commit hook), counts
+    as not answering; it may still perform the request when it comes back.
+  - An action that cannot run where `desk` is now is refused with the
+    reason. None is dropped in silence.
 - The effect gate (`src/desk/gate.cinch`). Each effect is checked against
   who caused it. Anyone may read. An outside caller may not edit text,
   discard a file's changes or use the clipboard. Only the keyboard may
   save a file, change the repository (stage, unstage, commit) or quit
-  `desk`; an outside caller is refused with the reason. The rule is applied
+  `desk`; an outside caller is refused with the reason. The actions that
+  type and erase are refused too, although no request can name them yet. The rule is applied
   to what a request will really do, so a menu is no way round it. These
   rules are placeholders to show the mechanism.
 - One place that starts a process: `run-script` in
   `src/desk/effects.cinch`. Git is the only program it runs, through
   `/bin/sh` so that git's errors are captured and do not reach the screen.
-- 197 tests of the core, the view and the request handler
-  (`src/test.cinch`), and 24 of the shell with real files, a real git
+- 208 tests of the core, the view and the request handler
+  (`src/test.cinch`), and 25 of the shell with real files, a real git
   repository and a real socket (`src/test-shell.cinch`). The event loop
   and the terminal have no tests.
 
@@ -134,18 +146,26 @@ Limits of the git view:
 - Reading again every two seconds runs `git status` and `git diff` that
   often while the git view is shown, which may be slow in a very large
   repository. They take no optional locks, so they do not get in the way
-  of another git.
+  of another git. The diff is git's own: a configured external diff
+  program is not run.
+- In the file browser the same reading lists three directories (the
+  current one, its parent and a previewed one) and looks at every entry
+  of each, which may be slow in a directory of many thousands of files.
 - Checked on screen with keys sent by Rex, against a scratch repository.
 
 Limits of the socket:
 
-- macOS only. It binds libc directly, with a non-blocking listener polled
+- macOS on Apple silicon only: finding out what is at the socket's path
+  reads the layout of `struct stat` there. It binds libc directly, with a non-blocking listener polled
   once per pass of the event loop, because the standard library's `accept`
   blocks.
 - One socket per user: `desk.sock` in `$TMPDIR`, or the path in `DESK_SOCKET`.
+  A caller whose `TMPDIR` is not the one `desk` started with, such as an
+  agent in a sandbox, finds no `desk` unless both are given the same
+  `DESK_SOCKET`.
   The most recently started `desk` owns it, and an older one leaves it
-  alone when it quits. A file at that path that is not a socket is not
-  replaced; `desk` then says that outside commands are off. Choosing among several running
+  alone when it quits. Anything at that path that is not a socket (a
+  file, a named pipe) is not replaced; `desk` then says that outside commands are off. Choosing among several running
   instances by project directory is not built.
 - `desk actions` reports whether an action's precondition holds, not whether
   the caller is permitted to perform it.
@@ -167,7 +187,8 @@ in the `cinch-playground` repository, which other work there also uses:
 ln -s ../cinch-playground/vendor vendor
 ```
 
-To build the toolchain:
+To build the toolchain, with `git`, `jq` and a nightly `cinch` already
+installed (the nightly is the seed for the bootstrap):
 
 ```sh
 git clone --depth 1 https://github.com/iand675/cinch.git vendor/cinch
@@ -184,10 +205,14 @@ Then, in this repository:
 
 ```sh
 ./build.sh          # build bin/desk
-./build.sh check    # type-check only
+./build.sh check    # type-check desk and both sets of tests
 ./build.sh test     # build and run both sets of tests
 bin/desk [DIRECTORY]  # run; needs a terminal
+bin/desk --help       # the commands
 ```
+
+The socket tests bind a socket in `$TMPDIR`, so `./build.sh test` fails at
+"a socket can be opened" where a sandbox forbids that.
 
 ## Cinch toolchain
 
@@ -223,6 +248,13 @@ What was learned while building:
   are fixed at compile time.
 
 ## Decided
+
+This section records the design that was agreed, in the present tense,
+whether or not it is built. "Status" above says what exists. Not built:
+panes, splits and tabs (`pane.split`), the branch in a pane's title,
+nested menus and their breadcrumb, the gate's "ask" answer, per-caller
+capabilities beyond keyboard and outside, proposals from an agent, the
+process policy and launcher, and `desk events`.
 
 ### Architecture
 
@@ -284,6 +316,7 @@ What was learned while building:
   | `l` / `right` / `enter` | Open; in a field or menu, accept |
   | `h` / `left` | Go to the parent directory |
   | `g` / `home`, `G` / `end` | First row, last row |
+  | `J` / `pgdown`, `K` / `pgup` | Scroll the preview or the diff |
   | `/` | Filter this list |
   | `1`, `2`, `3` (`ctrl+1`, `ctrl+2`, `ctrl+3` anywhere) | Show the files, git, the open file |
   | `.` | Show or hide hidden files |
@@ -312,7 +345,9 @@ What was learned while building:
 
 - Each pane has a frame with a title that shows the view type and its
   context, such as a path or a branch.
-- One hint bar with two states, both generated from the keymap:
+- One hint bar with two states, both generated from the keymap (the
+  editor's, find's and the commit message's bars are still written by
+  hand):
   - **Resting**: always visible. It shows the mode, the focused view's
     most-used keys, and the entry keys for the menus. It takes one line
     when everything fits and two when it does not. A refusal or failure
@@ -477,7 +512,8 @@ To work out before building:
 - **More editing commands**: by word, replace, search backwards.
 - **Action keys inside a menu**: a menu's characters filter it, so an
   action's own key does not work while the menu is open. This is accepted
-  for now, because the keys work outside the menu.
+  for now, because the keys work outside the menu. In a field a menu
+  shows the chord that works there, or no key if there is none.
 - **Built-in terminal view** on libghostty: deferred. Rex is already the
   multiplexer, and an embedded emulator would not change how keys reach us.
 

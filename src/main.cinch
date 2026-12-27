@@ -9,10 +9,13 @@ import data/bool
 import data/list
 import data/nat
 import data/option hiding (map)
+import data/path (from-string)
 import data/result hiding (from, map)
 import data/string as string
 import effect/env as env
 import effect/file-path (filepath-abs)
+import effect/fs (IsDirectory, file-meta-kind)
+import effect/fs as fs
 import effect/process as process
 import relation/eq
 import relation/ord
@@ -188,6 +191,21 @@ client words = do
 is-request: String -> Bool
 is-request w = w == "do" || w == "inspect" || w == "actions"
 
+usage: String
+usage = string/concat-all
+  [ "usage: desk [DIRECTORY]          browse a directory; needs a terminal\n"
+  , "       desk do NAME [count=N]    perform an action in the running desk\n"
+  , "       desk inspect              print the running desk's state as JSON\n"
+  , "       desk actions              print every action as JSON\n"
+  , "To browse a directory named do, inspect or actions, write ./do.\n"
+  ]
+
+-- | Say why desk did not start, on standard error. The status is 2.
+complain: String -> [IO] Int
+complain why = do
+  _ <- socket/write-text 2 why
+  2
+
 main: [IO] Int
 main = do
   given <- process/args
@@ -196,13 +214,29 @@ main = do
         Err _ -> []
   case words of
     Cons w _ | is-request w -> client words
+    Cons w _ | w == "-h" || w == "--help" || w == "help" -> do
+      _ <- ioWrite (string/to-bytes usage)
+      0
+    Cons w _ | string/has-prefix "-" w -> complain (string/concat-all ["desk: unknown option ", w, "\n", usage])
+    Cons _ (Cons _ _) -> complain (string/concat "desk: too many arguments\n" usage)
     Cons d _ -> browse d
     Nil -> browse "."
+
+is-directory: String -> [IO] Bool
+is-directory p = case fs/metadata (from-string p) of
+  Err _ -> False
+  Ok m -> (case file-meta-kind m of
+    IsDirectory -> True
+    _ -> False)
 
 browse: String -> [IO] Int
 browse given = do
   dir <- case filepath-abs given of
     Ok p -> p
     Err _ -> given
-  _ <- run dir
-  0
+  there <- is-directory dir
+  case there of
+    False -> complain (string/concat-all ["desk: ", given, " is not a directory\n"])
+    True -> do
+      _ <- run dir
+      0
